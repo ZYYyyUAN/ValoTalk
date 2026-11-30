@@ -1,4 +1,4 @@
-"""更新提示弹窗（iOS 风格，和主界面一致）。"""
+"""上游版本提示和源码下载；定制版不直接覆盖更新。"""
 from __future__ import annotations
 
 import threading
@@ -70,9 +70,9 @@ class NoticeDialog:
 
 
 class UpdateDialog:
-    """发现新版本 → 下次再说 / 立即更新。
+    """发现新版本 → 下次再说 / 下载上游源码。
 
-    下载和覆盖都在后台线程，主线程只刷新界面。
+    下载在后台线程，主线程只刷新界面；不覆盖本地定制。
     """
 
     def __init__(self, master: tk.Tk, info: UpdateInfo, updater,
@@ -80,14 +80,13 @@ class UpdateDialog:
                  on_later: Callable[[], None] | None = None):
         self.info = info
         self.updater = updater
-        self.on_applied = on_applied
         self.log = log
         self.on_later = on_later
         self._busy = False
         self._staging = None
         # worker 线程只写这几个字段，界面由主线程 _tick() 轮询刷新
         # —— 跨线程直接调 tkinter.after() 会丢回调，之前就是卡在「正在下载」
-        self._state = "idle"      # idle / downloading / applying / done / failed
+        self._state = "idle"      # idle / downloading / done / failed
         self._err = ""
         self._pct = 0
         self._prog_label = ""
@@ -153,7 +152,7 @@ class UpdateDialog:
             warn = tk.Label(
                 wrap,
                 text="⚠ 这是测试版：界面和功能还在调整，可能不稳定。\n"
-                     "  建议先备份当前版本（安装时会自动备份到 cache/update/backup/）。",
+                     "  仅下载供分支合并，不会覆盖当前定制版。",
                 bg=ui.BG, fg=ui.ORANGE, font=(ui.FONT, ui.FS_SMALL),
                 justify="left", anchor="w", wraplength=430)
             warn.pack(fill="x", pady=(10, 0))
@@ -193,12 +192,12 @@ class UpdateDialog:
         # 底部按钮
         row = tk.Frame(wrap, bg=ui.BG)
         row.pack(fill="x", pady=(16, 0))
-        self.hint = tk.Label(row, text="", bg=ui.BG, fg=ui.TEXT3,
+        self.hint = tk.Label(row, text="仅下载，不覆盖本地定制", bg=ui.BG, fg=ui.TEXT3,
                              font=(ui.FONT, ui.FS_SMALL), anchor="w")
         self.hint.pack(side="left")
 
-        self.btn_now = ui.RoundButton(row, "立即更新", command=self._update_now,
-                                      width=104, height=34, fill=ui.BLUE,
+        self.btn_now = ui.RoundButton(row, "下载上游源码", command=self._update_now,
+                                      width=130, height=34, fill=ui.BLUE,
                                       bold=True, bg=ui.BG)
         self.btn_now.pack(side="right")
         self.btn_later = ui.RoundButton(row, "下次再说", command=self._later,
@@ -260,14 +259,10 @@ class UpdateDialog:
                 self._err = self.updater.last_error or "下载失败"
                 self._state = "failed"
                 return
+            self._staging = staging
             self._pct = 100
-            self._prog_label = "校验完成"
-            self._state = "applying"
-            self.log("[更新] 下载完成，开始覆盖 …")
-            if not self.updater.apply(staging):
-                self._err = self.updater.last_error or "覆盖失败"
-                self._state = "failed"
-                return
+            self._prog_label = "下载完成"
+            self.log(f"[更新] 上游源码已暂存至 {staging}，请通过定制分支合并；未覆盖当前版本")
             self._state = "done"
         except Exception as exc:
             self._err = f"{type(exc).__name__}: {exc}"
@@ -279,13 +274,11 @@ class UpdateDialog:
             return
         st = self._state
         try:
-            if st in ("downloading", "applying"):
+            if st == "downloading":
                 self.prog.set_value(self._pct)
                 self.prog_lbl.configure(text=self._prog_label)
-                if st == "applying":
-                    self._set_hint("正在覆盖文件 …", ui.TEXT2)
             elif st == "done":
-                self._applied()
+                self._downloaded()
                 return
             elif st == "failed":
                 self._failed(self._err)
@@ -313,24 +306,18 @@ class UpdateDialog:
             pass
         self.log(f"[更新] {err}")
 
-    def _applied(self) -> None:
+    def _downloaded(self) -> None:
         self._busy = False
-        try:
-            self.prog.set_value(100)
-            self.prog_lbl.configure(text="完成")
-            self._set_hint("更新完成，重启后生效", ui.GREEN)
-            self.btn_now.set_text("立即重启")
-            self.btn_now.set_command(self._restart)
-            self.btn_later.set_enabled(True)
-            self.txt.configure(state="normal")
-            self.txt.delete("1.0", "end")
-            self.txt.insert("1.0",
-                            f"已更新到 v{self.info.version}，备份保存在 cache/update/backup/。\n\n"
-                            "点「立即重启」关闭并重新打开 ValoTalk。")
-            self.txt.configure(state="disabled")
-        except Exception:
-            pass
-
-    def _restart(self) -> None:
-        self.top.destroy()
-        self.on_applied()
+        self.prog.set_value(100)
+        self.prog_lbl.configure(text="完成")
+        self._set_hint("已下载，请通过定制分支合并", ui.GREEN)
+        self.btn_now.set_text("关闭")
+        self.btn_now.set_command(self.top.destroy)
+        self.btn_later.set_enabled(True)
+        self.txt.configure(state="normal")
+        self.txt.delete("1.0", "end")
+        self.txt.insert("1.0",
+                        f"上游 v{self.info.version} 源码已下载至：\n{self._staging}\n\n"
+                        "当前定制版未被覆盖，无需重启。\n"
+                        "请通过定制分支合并、验证后更新。")
+        self.txt.configure(state="disabled")

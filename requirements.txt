@@ -3,6 +3,7 @@ numpy>=1.26
 requests>=2.31
 
 # 音频采集与播放（WASAPI loopback 采游戏声音、按设备播放 TTS）
+pycaw; sys_platform == "win32"
 soundcard>=0.4.3
 sounddevice>=0.4.6
 miniaudio>=1.59

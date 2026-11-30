@@ -1036,11 +1036,11 @@ v2.1.2  →  v2.1.3
 │ - 软件内自动更新：启动时检查…    │
 │ - 更新走 jsdelivr CDN…           │
 └──────────────────────────────────┘
-   [下次再说]  [立即更新]
+   [下次再说]  [下载上游源码]
 ```
 
 - **下次再说**：记住这个版本，下次启动不再弹（出现更新的版本才会再提示）
-- **立即更新**：显示进度条 → 下载 → 覆盖 → 变成「立即重启」，点一下自动重开
+- **下载上游源码**：显示进度条 → 下载到暂存目录，仅供 Git 分支合并；不覆盖本地定制、不自动重启。
 - **手动检查**：点标题栏的版本号 `v2.1.2` 也能查
 
 更新**只覆盖** `valotalk/`、`run.bat`、`README.md`、`CHANGELOG.md`，
@@ -1109,3 +1109,44 @@ valotalk/
    ├─ probe_env.py        环境自检
    └─ selftest.py         离线冒烟测试
 ```
+
+## 12. 本地定制分支维护
+
+本地运行分支为 `codex/local-custom`，合入上游正式版 v3.3.5，同时保留纯色界面、Windows 原生标题栏与缩放，以及切页时的控件和滚动状态。
+版本号仍与上游一致，窗口额外标明“定制”；上游更新器只检查和下载源码，不能直接应用覆盖。
+
+开始采集默认不隐藏主窗口。需要迷你控制条时，在配置页启用“开始采集后收起主窗口”；控制条也使用系统标题栏。
+云端识别启动不预加载本地模型；云端失败默认跳过，只有显式设置 `asr.cloud_fallback=true` 才回退本地。旧配置的显式值不强制改写。
+进程音频过滤沿用上游会话音量/静音判定，不是实时音频峰值检测，也不能从混合声音中分离 Discord。
+
+### 后续升级
+
+先提交本地代码改动，保持工作区干净；配置、密钥、模型及缓存保持本地、不入库。将下面 `vX.Y.Z` 替换为已经核对的正式版 tag：
+
+```powershell
+git fetch origin tag vX.Y.Z
+git worktree add -b codex/integrate-vX.Y.Z cache/integration-vX.Y.Z codex/local-custom
+git -C cache/integration-vX.Y.Z merge --no-commit --no-ff vX.Y.Z
+```
+
+在隔离工作区逐项处理界面接口冲突，保留本地窗口/切页/更新保护，而不是直接选择整份上游主程序。验证命令（使用主目录虚拟环境，测试不采集音频或调用远端识别）：
+
+```powershell
+.venv\Scripts\python.exe cache/integration-vX.Y.Z/tools/custom_merge_test.py
+.venv\Scripts\python.exe cache/integration-vX.Y.Z/tools/test_custom_updater.py
+.venv\Scripts\python.exe cache/integration-vX.Y.Z/tools/callout_test.py
+.venv\Scripts\python.exe cache/integration-vX.Y.Z/tools/agent_voice_test.py
+.venv\Scripts\python.exe cache/integration-vX.Y.Z/tools/ui_response_test.py
+```
+
+通过后在隔离工作区提交合并，再在主目录 `git merge --ff-only codex/integrate-vX.Y.Z`。测试工具会关闭自动采集、远程控制和更新检查；不要额外传入 `--capture`，除非打算测试真实采集。
+
+### 回退本次升级
+
+关闭 ValoTalk，确认没有尚未保存的代码改动后，在主目录执行：
+
+```powershell
+git switch codex/pre-v3.3.5
+```
+
+再运行 `run.bat` 即回到升级前的定制代码（提交 `d03b740`）。配置文件不会随 Git 切换。升级前文件 SHA256、合并差异与验证日志保存在本地 `cache/merge_review_v335/`。

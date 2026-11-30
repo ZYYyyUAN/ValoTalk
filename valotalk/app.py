@@ -13,6 +13,7 @@ import os
 os.environ.setdefault("HF_ENDPOINT", "https://hf-mirror.com")
 
 import queue
+import re
 import subprocess
 import threading
 import time
@@ -25,6 +26,8 @@ import numpy as np
 
 from . import PRERELEASE, __version__
 from . import capture, envcheck, remote, ui_theme as ui, updater, winapi
+from . import callouts
+from .audio_filter import ProcessAudioFilter, is_agent_voice
 from .asr import WhisperASR
 from .asr_cloud import CloudASR, fix_ja_terms
 from .profiles import Profiles
@@ -151,6 +154,27 @@ class Job:
     t0: float = field(default_factory=time.time)
 
 
+_SPLIT_SEP = re.compile(r"[，,；;、]")
+
+
+def _split_calls(text: str, max_parts: int = 3) -> str:
+    """把一条里的多个报点拆成多行。
+
+    只有「每段都很短」才拆 —— 真报点就是短句。长句原样返回，
+    免得把正常句子切碎。
+    """
+    if not text or "\n" in text:
+        return text
+    if len(text) > 24:                 # 长句是正常句子，不拆
+        return text
+    parts = [p.strip() for p in _SPLIT_SEP.split(text) if p.strip()]
+    if not (2 <= len(parts) <= max_parts):
+        return text
+    if max(len(p) for p in parts) > 16:
+        return text
+    return "\n".join(parts[:max_parts])
+
+
 class App:
     def __init__(self):
         winapi.enable_dpi_awareness()
@@ -165,6 +189,7 @@ class App:
         self.asr_cloud = CloudASR(self._get, log=self.log)
         self.translator = Translator(self._get)
         self.tts = TTS(self._get, log=self.log)
+        self.audio_filter = ProcessAudioFilter(self._get)
         self.ocr = ChatOCR(self._get)
         self.differ = LineDiffer()
 
@@ -231,13 +256,14 @@ class App:
         # 等游戏进程可查再判权限（游戏没开时 keyinject_blocked 返回 False）
         self.root.after(1800, self._check_permission)
         self.root.after(300, self._autostart)
+        self.root.after(2500, self._maybe_prompt_cloud_asr)
         self.root.after(4000, self._check_update_async)
         self.root.protocol("WM_DELETE_WINDOW", self.shutdown)
 
     # ============================================================ UI
     def _build_ui(self) -> None:
         self.root = tk.Tk()
-        self.root.title(f"ValoTalk v{__version__} · 无畏契约实时翻译")
+        self.root.title(f"ValoTalk v{__version__} · 本地定制 · 无畏契约实时翻译")
         # 初始 1024×768，最小 880×660；允许系统自由缩放。
         # 高度取 768 是因为配置页卡片叠起来实测需要 ~660px 内容区，
         # 720 高会溢出 30 多像素、底部 dock 被裁。
@@ -257,7 +283,7 @@ class App:
 
         tk.Label(head, text="ValoTalk", bg=ui.HEAD_BG, fg=ui.TEXT,
                  font=(ui.FONT, 18, "bold")).pack(side="left")
-        self.ver_lbl = tk.Label(head, text=f"v{__version__}", bg=ui.HEAD_BG, fg=ui.TEXT3,
+        self.ver_lbl = tk.Label(head, text=f"v{__version__} · 定制", bg=ui.HEAD_BG, fg=ui.TEXT3,
                                 font=(ui.FONT, 9), cursor="hand2")
         self.ver_lbl.pack(side="left", padx=(6, 0), pady=(7, 0))
         # 测试版标记：标题旁边挂个小橙标，一眼能看出不是正式版
@@ -364,6 +390,16 @@ class App:
         self.cb_mic = self._device_row(body, "我的麦克风", "audio.mic_device")
         self.cb_tts = self._device_row(body, "TTS 输出", "audio.tts_output_device")
 
+        # 设备自检：一键检测 + 自动填写（比让用户自己认设备名靠谱）
+        chk_row = tk.Frame(body, bg=ui.CARD)
+        chk_row.pack(fill="x", pady=(4, 0))
+        ui.RoundButton(chk_row, "设备检测", command=self._device_selfcheck,
+                       width=96, height=28, bg=ui.CARD).pack(side="left")
+        self._dev_hint = tk.Label(
+            chk_row, text="自动识别并填写上面三项", bg=ui.CARD, fg=ui.TEXT3,
+            font=(ui.FONT, 8), anchor="w")
+        self._dev_hint.pack(side="left", padx=(8, 0))
+
         # 服务器（就放在这里，打开就能看到）
         row = tk.Frame(body, bg=ui.CARD)
         row.pack(fill="x", pady=(6, 0))
@@ -451,6 +487,7 @@ class App:
         self.v_through = tk.BooleanVar(value=bool(self._get("overlay.click_through", True)))
         self.v_cpu = tk.BooleanVar(value=str(self._get("asr.device", "auto")) == "cpu")
         self.v_remote = tk.BooleanVar(value=bool(self._get("remote.enabled", False)))
+        self.v_clip = tk.BooleanVar(value=bool(self._get("translate.copy_to_clipboard", True)))
 
         for text, var, cb in [
             ("队友语音 → 中文字幕", self.v_team,
@@ -464,6 +501,7 @@ class App:
             ("字幕穿透鼠标", self.v_through, self._on_through_toggle),
             ("识别用 CPU（不抢显卡）", self.v_cpu, self._on_cpu_toggle),
             ("手机遥控", self.v_remote, self._on_remote_toggle),
+            ("复制译文到剪贴板", self.v_clip, self._on_clip_toggle),
         ]:
             tr = ui.ToggleRow(b2, text, var, command=cb)
             tr.pack(fill="x", pady=1)
@@ -496,27 +534,39 @@ class App:
         cfg_card = ui.RoundCard(cfg_left, pad=16)
         cfg_card.pack(fill="both", expand=True)
 
+        window_settings = self._section(cfg_card.body, "窗口", first=True)
+        self.v_hide_on_start = tk.BooleanVar(value=self._get("ui.hide_on_start", False))
+        ui.ToggleRow(window_settings, "开始采集后收起主窗口", self.v_hide_on_start,
+                     command=lambda: self._set("ui.hide_on_start", self.v_hide_on_start.get())).pack(fill="x")
+
         # ===== 分区：快捷键 =====
-        b3 = self._section(cfg_card.body, "快捷键（改完立刻生效）", first=True)
+        b3 = self._section(cfg_card.body, "快捷键（改完立刻生效）")
 
         self.hk_vars: dict[str, tk.StringVar] = {}
         self.hk_combos: dict = {}
-        specs = [("ptt", "说中文"), ("toggle_click_through", "穿透"),
-                 ("clear_overlay", "清屏"), ("toggle_mute_outgoing", "静音")]
+        specs = [("ptt", "说中文（发语音）"), ("ptt_clip", "说中文（复制）"),
+                 ("toggle_click_through", "穿透"),
+                 ("clear_overlay", "清屏"), ("toggle_mute_outgoing", "静音"),
+                 ("review_subtitles", "回看")]
         cur = self._get("hotkeys", {}) or {}
-        hk_row = tk.Frame(b3, bg=ui.CARD)
-        hk_row.pack(fill="x")
-        for key, label in specs:
-            cell = tk.Frame(hk_row, bg=ui.CARD)
-            cell.pack(side="left", padx=(0, 6))
-            tk.Label(cell, text=label, bg=ui.CARD, fg=ui.TEXT2,
-                     font=(ui.FONT, ui.FS_SMALL), anchor="w").pack(anchor="w")
-            rc = ui.RoundCombo(cell, winapi.HOTKEY_CHOICES, width=96, height=28)
-            rc.set(str(cur.get(key, "")).upper())
-            rc.pack()
-            rc.bind_select(self._apply_hotkeys)
-            self.hk_vars[key] = rc.var
-            self.hk_combos[key] = rc
+        # 每行最多 3 个，多了换行
+        per_row = 3
+        for row_idx in range(0, len(specs), per_row):
+            hk_row = tk.Frame(b3, bg=ui.CARD)
+            hk_row.pack(fill="x", pady=(0, 4))
+            for key, label in specs[row_idx:row_idx + per_row]:
+                cell = tk.Frame(hk_row, bg=ui.CARD)
+                cell.pack(side="left", padx=(0, 10))
+                tk.Label(cell, text=label, bg=ui.CARD, fg=ui.TEXT2,
+                         font=(ui.FONT, ui.FS_SMALL),
+                         anchor="w").pack(anchor="w")
+                rc = ui.RoundCombo(cell, winapi.HOTKEY_CHOICES,
+                                   width=108, height=28)
+                rc.set(str(cur.get(key, "")).upper())
+                rc.pack()
+                rc.bind_select(self._apply_hotkeys)
+                self.hk_vars[key] = rc.var
+                self.hk_combos[key] = rc
 
         sub = tk.Frame(b3, bg=ui.CARD)
         sub.pack(fill="x", pady=(8, 0))
@@ -998,10 +1048,12 @@ class App:
                  font=(ui.FONT, ui.FS_SMALL), width=8,
                  anchor="w").pack(side="left")
         self.cb_channel = ui.RoundCombo(
-            ch_row, ["正式版", "轻量版"], width=150, height=28)
+            ch_row, ["正式版", "Beta版", "轻量版"], width=150, height=28)
         self.cb_channel.pack(side="left", padx=(0, 8))
+        _ch = str(self._get("update.channel", "stable") or "stable").lower()
         self.cb_channel.set(
-            "轻量版" if str(self._get("update.channel", "stable")) == "lite"
+            "轻量版" if _ch.startswith("lite")
+            else "Beta版" if _ch.startswith("beta")
             else "正式版")
         self.cb_channel.bind_select(self._on_channel_change)
         self._channel_hint = tk.Label(
@@ -1047,13 +1099,34 @@ class App:
         tk.Label(sp_txt, text="微信扫码 · 点图片可放大", bg=ui.CARD,
                  fg=ui.TEXT3, font=(ui.FONT, 8), anchor="w").pack(fill="x")
 
+        # ---- 感谢名单（从远程 JSON 加载，改文件就生效，不用发版）----
+        self._thanks_frame = tk.Frame(b3, bg=ui.CARD)
+        self._thanks_frame.pack(fill="x", pady=(10, 2))
+        self._thanks_title = tk.Label(
+            self._thanks_frame, text="感谢名单", bg=ui.CARD, fg=ui.TEXT2,
+            font=(ui.FONT, 9, "bold"), anchor="w")
+        self._thanks_title.pack(fill="x")
+        self._thanks_body = tk.Label(
+            self._thanks_frame, text="加载中…", bg=ui.CARD, fg=ui.TEXT3,
+            font=(ui.FONT, ui.FS_SMALL), anchor="w", justify="left")
+        self._thanks_body.pack(fill="x", pady=(2, 0))
+        # 后台加载（不卡界面）
+        threading.Thread(target=self._load_thanks, daemon=True).start()
+
     # ============================================================ 外观 / 线路
 
     def _on_channel_change(self) -> None:
         """切换更新线路：只影响「检查更新」看哪一串 release。"""
-        ch = "lite" if "轻量" in self.cb_channel.get() else "stable"
+        label = self.cb_channel.get()
+        if "轻量" in label:
+            ch = "lite"
+        elif "beta" in label.lower():
+            ch = "beta"
+        else:
+            ch = "stable"
         self._set("update.channel", ch)
-        self.log(f"[更新] 线路切到{'轻量版' if ch == 'lite' else '正式版'}")
+        name = {"lite": "轻量版", "beta": "Beta版", "stable": "正式版"}.get(ch, ch)
+        self.log(f"[更新] 线路切到{name}")
 
     def _show_sponsor_big(self) -> None:
         """点赞助码弹原尺寸大图（小图在某些屏幕上扫不出来）。"""
@@ -1262,14 +1335,86 @@ class App:
         self.log(f"开关 {name} → {'开' if value else '关'}")
 
     def _refresh_devices(self, initial: bool = False) -> None:
-        outs = [d["name"] for d in capture.list_outputs()]
-        ins = [d["name"] for d in capture.list_inputs()]
-        self.cb_game["values"] = outs
-        self.cb_tts["values"] = outs
-        self.cb_mic["values"] = ins
+        # ★ 三个下拉各用各的过滤规则：
+        #   游戏输出 → 只真实扬声器/耳机（虚拟设备抓不到队友语音）
+        #   我的麦克风 → 只真实麦克风（虚拟麦克风不是用户的嘴）
+        #   TTS 输出 → 只虚拟声卡（声音要送进虚拟线缆给游戏当麦克风）
+        real_outs = [d["name"] for d in capture.list_real_outputs()]
+        virt_outs = [d["name"] for d in capture.list_virtual_outputs()]
+        real_ins = [d["name"] for d in capture.list_real_inputs()]
+        self.cb_game["values"] = real_outs
+        self.cb_tts["values"] = virt_outs
+        self.cb_mic["values"] = real_ins
         if initial:
             self._autofill_devices(quiet=True)
-        self.log(f"设备：{len(outs)} 个输出 / {len(ins)} 个输入")
+        self.log(f"设备：{len(real_outs)} 个真实输出 / "
+                 f"{len(virt_outs)} 个虚拟输出 / {len(real_ins)} 个麦克风")
+
+    def _device_selfcheck(self) -> None:
+        """设备自检：检测所有音频设备、自动填写、给出诊断建议。
+
+        比让用户自己在几十个设备名里挑靠谱得多 —— 尤其 VB-CABLE 这类
+        虚拟设备，名字长、容易选错（选错的表现是"队友听不到"）。
+        """
+        try:
+            outs = capture.list_outputs()
+            ins = capture.list_inputs()
+        except Exception as e:
+            self.log(f"[设备] 枚举失败：{e}")
+            return
+
+        lines: list[str] = []
+        lines.append(f"检测到 {len(outs)} 个输出设备 / {len(ins)} 个输入设备")
+
+        # ---- 1. 游戏输出（建议物理耳机，不要虚拟线缆）----
+        game = capture.guess_game_output()
+        if game:
+            self._set("audio.game_output_device", game, save=False)
+            self.cb_game.set(game)
+            lines.append(f"✓ 游戏输出 → {game}")
+            low = game.lower()
+            if any(b in low for b in ("cable", "virtual", "voicemeeter")):
+                lines.append("  ⚠ 这是虚拟设备，队友语音可能抓不到。"
+                             "建议选物理耳机/扬声器")
+        else:
+            lines.append("✗ 没找到可用的输出设备")
+
+        # ---- 2. 我的麦克风 ----
+        mic = ins[0]["name"] if ins else ""
+        if mic:
+            self._set("audio.mic_device", mic, save=False)
+            self.cb_mic.set(mic)
+            lines.append(f"✓ 麦克风 → {mic}")
+        else:
+            lines.append("✗ 没找到麦克风")
+
+        # ---- 3. TTS 输出（VB-Cable 虚拟麦克风）----
+        tts = capture.guess_tts_output()
+        if tts:
+            self._set("audio.tts_output_device", tts, save=False)
+            self.cb_tts.set(tts)
+            lines.append(f"✓ TTS 输出 → {tts}")
+        else:
+            lines.append("✗ 没找到 VB-CABLE。装一个虚拟声卡才能把英文"
+                         "送进游戏麦克风（https://vb-audio.com/Cable/）")
+
+        # ---- 4. 虚拟声卡检查 ----
+        has_cable = any("cable" in (o.get("name") or "").lower() for o in outs)
+        if has_cable:
+            lines.append("✓ 已安装 VB-CABLE")
+        else:
+            lines.append("⚠ 未检测到 VB-CABLE：只能听译，队友听不到你的英文")
+
+        self.cfg.save()
+        for ln in lines:
+            self.log(f"[设备] {ln}")
+        try:
+            ok = sum(1 for ln in lines if ln.startswith("✓"))
+            self._dev_hint.configure(
+                text=f"已填好 {ok} 项，详见日志" if ok else "有问题，见日志",
+                fg=ui.GREEN if ok >= 3 else ui.TEXT3)
+        except Exception:
+            pass
 
     def _autofill_devices(self, quiet: bool = False) -> None:
         if not self._get("audio.game_output_device"):
@@ -1309,15 +1454,45 @@ class App:
             txt, color = f"☁ {who} + {trans}", ui.BLUE
             tip = "音频会上传到该服务"
         else:
-            # 没配 / 没启用 / 云端不可用 —— 都是走本地
-            txt, color = f"本地识别 + {trans}", ui.TEXT3
-            tip = ""
+            # 没配 / 没启用 / 云端不可用 —— 都是走本地。
+            # 本地 whisper 在 CPU 上实时率约 0.24，打游戏会抢 CPU，
+            # 这里必须让用户看见代价（同类工具把「云端、本机占用低」
+            # 当核心卖点，说明这是普遍痛点）。
+            txt, color = f"本地识别（吃 CPU）+ {trans}", "#B45309"
+            tip = ("本地识别会占用 CPU，打游戏掉帧；"
+                   "配了云端密钥可显著降低占用")
         try:
             self.asr_mode_lbl.configure(text=txt, fg=color)
         except Exception:
             pass
         if tip:
             self.log(f"[识别] {txt}（{tip}）")
+
+    def _maybe_prompt_cloud_asr(self) -> None:
+        """首次启动且没配云端识别时，提示一次（只提示一次）。"""
+        if bool(self._get("asr.cloud_prompted", False)):
+            return
+        try:
+            lang = str(self._get("asr.lang_teammates", "en") or "en")
+            if self._use_cloud_asr(lang):
+                self._set("asr.cloud_prompted", True)
+                return
+        except Exception:
+            pass
+        self._set("asr.cloud_prompted", True)
+        try:
+            from .update_ui import NoticeDialog
+            NoticeDialog(
+                self.root, "要打游戏，建议用云端识别",
+                "现在走本机识别：能离线用、音频不外传，"
+                "但会占 CPU（打游戏容易掉帧）。\n\n"
+                "配一个云端识别的密钥（阿里云百炼 / 硅基流动都行），"
+                "识别和翻译都在云端完成，本机几乎不占 CPU。\n\n"
+                "在「配置」页 → 翻译 → 填 base_url / 模型 / 密钥，"
+                "识别那栏留空就会自动跟随。",
+                kind="info")
+        except Exception:
+            self.log("[提示] 用本地识别会占 CPU，配云端密钥可显著降低占用")
 
     def _on_server_change(self) -> None:
         label = self.cb_server.get()
@@ -1447,18 +1622,44 @@ class App:
 
     # ============================================================ 热键
     def _apply_hotkeys(self) -> None:
-        """界面改了快捷键后立即重建绑定，不用重启。"""
+        """界面改了快捷键后立即重建绑定，不用重启。
+
+        ⚠️ 检测到重复/非法时必须回滚下拉框到旧值 —— 只 log 不改 UI
+        的话，下拉框还显示着重复的键，用户以为改成功了。
+        """
         hk = {k: (v.get() or "").strip().lower() for k, v in self.hk_vars.items()}
+        old = {k: str(self._get("hotkeys." + k, "") or "").strip().lower()
+               for k in self.hk_vars}
+
+        def _rollback(changed_key: str):
+            """把改错的下拉框拉回旧值。"""
+            if changed_key in self.hk_combos:
+                try:
+                    self.hk_combos[changed_key].set(
+                        (old.get(changed_key) or "").upper())
+                except Exception:
+                    pass
+
+        # 找出哪个键被改了（用于回滚）
+        changed = [k for k in hk if hk.get(k) != old.get(k)]
+
         if not all(hk.values()):
             self.log("[快捷键] 有键位为空，已忽略本次修改")
+            for k in changed:
+                _rollback(k)
             return
         vals = list(hk.values())
         dup = sorted({v for v in vals if vals.count(v) > 1})
         if dup:
-            self.log(f"[快捷键] {', '.join(k.upper() for k in dup)} 被重复绑定，已忽略")
+            for k in changed:
+                _rollback(k)
+            self.log(f"[快捷键] {', '.join(v.upper() for v in dup)} "
+                     f"已被其他功能占用，已还原")
             return
         if "v" in vals:
-            self.log("[快捷键] V 是游戏开麦键，占用会冲突，已忽略")
+            for k in changed:
+                _rollback(k)
+            self.log("[快捷键] V 是游戏开麦键，占用会冲突，已还原")
             return
         for k, v in hk.items():
             self._set("hotkeys." + k, v, save=False)
@@ -1473,10 +1674,16 @@ class App:
         hk = self._get("hotkeys", {}) or {}
         self.hotkeys.bind("ptt", hk.get("ptt", "f2"),
                           on_press=self._ptt_down, on_release=self._ptt_up)
+        self.hotkeys.bind("ptt_clip", hk.get("ptt_clip", "f7"),
+                          on_press=self._ptt_clip_down,
+                          on_release=self._ptt_clip_up)
         self.hotkeys.bind("through", hk.get("toggle_click_through", "f3"),
                           on_press=self._toggle_through_hotkey)
         self.hotkeys.bind("clear", hk.get("clear_overlay", "f4"),
                           on_press=lambda: self.overlay.clear())
+        self.hotkeys.bind("review", hk.get("review_subtitles", "f6"),
+                          on_press=lambda: self._ui_call(
+                              self, "_review_subtitles"))
         self.hotkeys.bind("mute", hk.get("toggle_mute_outgoing", "f5"),
                           on_press=self._toggle_mute_outgoing)
         self.hotkeys.start()
@@ -1490,12 +1697,31 @@ class App:
             except Exception:
                 pass
         self._me_armed = True
+        self._me_clip_only = False       # False=发语音, True=只复制剪贴板
         self._ui_state("● 正在听你说…", "#fbbf24")
 
     def _ptt_up(self) -> None:
         self._me_armed = False
         seg = self._seg_me.flush() if self._seg_me else None
         if seg is not None and self.flags["me"] and not self._muted_outgoing:
+            self._submit_asr("me", seg)
+        self._ui_state("● 运行中", "#34d399")
+
+    def _ptt_clip_down(self) -> None:
+        """说中文 → 复制译文到剪贴板（不发语音）。按住说，松开翻译+复制。"""
+        if self._seg_me is not None:
+            try:
+                self._seg_me.reset()
+            except Exception:
+                pass
+        self._me_armed = True
+        self._me_clip_only = True
+        self._ui_state("● 正在听你说…（复制模式）", "#60a5fa")
+
+    def _ptt_clip_up(self) -> None:
+        self._me_armed = False
+        seg = self._seg_me.flush() if self._seg_me else None
+        if seg is not None and self.flags["me"]:
             self._submit_asr("me", seg)
         self._ui_state("● 运行中", "#34d399")
 
@@ -1869,6 +2095,13 @@ class App:
             self._refresh_asr_mode_label()
 
     # ============================================================ 手机遥控
+    def _on_clip_toggle(self) -> None:
+        """切换剪贴板模式：翻译完自动复制，按 Ctrl+V 发聊天。"""
+        val = bool(self.v_clip.get())
+        self._set("translate.copy_to_clipboard", val)
+        self.log("剪贴板模式：" + ("开（翻译完自动复制，Ctrl+V 发聊天）"
+                                 if val else "关"))
+
     def _on_remote_toggle(self) -> None:
         """功能开关区的「手机遥控当说话键」被切换。"""
         on = bool(self.v_remote.get())
@@ -1991,6 +2224,156 @@ class App:
             label("启动失败", ui.RED)
             self.log(f"[手机] 遥控启动失败：{self.remote.error}")
             self.log("       Windows 防火墙可能挡住了，点「二维码」→「放行防火墙」")
+
+    def _put_clipboard(self, text: str) -> None:
+        """把译文放进剪贴板（必须在 UI 线程调）。"""
+        try:
+            self.root.clipboard_clear()
+            self.root.clipboard_append(text)
+            self.log(f"[剪贴板] 已复制，按 Ctrl+V 发到聊天框：{text}")
+        except Exception as e:
+            self.log(f"[剪贴板] 复制失败：{e}")
+
+    @staticmethod
+    def _parse_thanks_csv(text: str) -> dict | None:
+        """解析感谢名单 CSV：name,note 两列。第一行是标题（可选）。"""
+        import csv as _csv
+        import io as _io
+        reader = _csv.reader(_io.StringIO(text))
+        rows = [r for r in reader if r and any(c.strip() for c in r)]
+        if not rows:
+            return None
+        people = []
+        for r in rows:
+            name = (r[0] if len(r) > 0 else "").strip()
+            note = (r[1] if len(r) > 1 else "").strip()
+            if not name:
+                continue
+            # 跳过表头
+            if name.lower() in ("name", "名字", "昵称", "姓名"):
+                continue
+            people.append({"name": name, "note": note})
+        return {"title": "感谢名单（按赞助先后顺序）",
+                "note": "感谢以下朋友的支持",
+                "people": people}
+
+    def _load_thanks(self) -> None:
+        """从远程加载感谢名单（CSV 或 JSON）。失败时读本地，再失败就隐藏。
+
+        优先 CSV（表格好编辑）：name,note 两列。
+        你在 GitHub 网页上改 thanks.csv 就行，不用发版。
+        """
+        data = None
+        # 1) 尝试远程 CSV → JSON
+        for fname, fmt in (("thanks.csv", "csv"), ("thanks.json", "json")):
+            url = ("https://cdn.jsdelivr.net/gh/LinDS-9A/ValoTalk@main/"
+                   f"valotalk/assets/{fname}")
+            try:
+                import urllib.request
+                req = urllib.request.Request(url, headers={"User-Agent": "ValoTalk"})
+                raw = urllib.request.urlopen(req, timeout=8).read()
+                text = raw.decode("utf-8-sig").strip()
+                if fmt == "csv" and "," in text:
+                    data = self._parse_thanks_csv(text)
+                elif fmt == "json":
+                    data = json.loads(text)
+                if data:
+                    break
+            except Exception:
+                continue
+        # 2) 读本地
+        if data is None:
+            base = os.path.join(os.path.dirname(os.path.abspath(__file__)),
+                                "assets")
+            for fname, fmt in (("thanks.csv", "csv"), ("thanks.json", "json")):
+                try:
+                    with open(os.path.join(base, fname), encoding="utf-8-sig") as f:
+                        text = f.read().strip()
+                    if fmt == "csv" and "," in text:
+                        data = self._parse_thanks_csv(text)
+                    elif fmt == "json":
+                        data = json.loads(text)
+                    if data:
+                        break
+                except Exception:
+                    continue
+
+        if not data:
+            self._ui_call(self, "_hide_thanks")
+            return
+
+        people = data.get("people") or []
+        lines = []
+        for p in people:
+            name = str(p.get("name", "")).strip()
+            note = str(p.get("note", "")).strip()
+            if name and note:
+                lines.append(f"{name}（{note}）")
+            elif name:
+                lines.append(name)
+        text = "\n".join(lines) if lines else "暂无"
+        note = str(data.get("note", "")).strip()
+
+        def apply():
+            try:
+                self._thanks_title.configure(text=data.get("title", "感谢名单"))
+                display = (f"{note}\n\n{text}" if note else text)
+                self._thanks_body.configure(text=display)
+            except Exception:
+                pass
+        self._uiq.put(apply)
+
+    def _hide_thanks(self) -> None:
+        try:
+            self._thanks_frame.pack_forget()
+        except Exception:
+            pass
+
+    def _review_subtitles(self) -> None:
+        """热键回看最近几条字幕（队友刚说的没看清时用）。"""
+        items = self.overlay.recent(5)
+        if not items:
+            self.log("[回看] 还没有字幕")
+            return
+        top = tk.Toplevel(self.root)
+        top.title("最近字幕")
+        top.configure(bg=ui.BG)
+        top.resizable(False, False)
+        try:
+            top.attributes("-topmost", True)
+        except Exception:
+            pass
+        box = tk.Frame(top, bg=ui.BG)
+        box.pack(padx=18, pady=14, fill="both", expand=True)
+        tag_color = {"队友": ui.BLUE, "我": ui.GREEN, "聊天": ui.TEXT2}
+        for it in items:
+            row = tk.Frame(box, bg=ui.BG)
+            row.pack(fill="x", pady=3)
+            tk.Label(row, text=f"[{it.tag}]", bg=ui.BG,
+                     fg=tag_color.get(it.tag, ui.TEXT3),
+                     font=(ui.FONT, 9, "bold")).pack(side="left", padx=(0, 6))
+            tk.Label(row, text=it.text, bg=ui.BG, fg=ui.TEXT,
+                     font=(ui.FONT, ui.FS_SMALL), wraplength=420,
+                     justify="left").pack(side="left")
+            if it.original:
+                tk.Label(row, text=f"  ({it.original})", bg=ui.BG,
+                         fg=ui.TEXT3, font=(ui.FONT, 8),
+                         wraplength=420, justify="left").pack(side="left")
+        tk.Label(box, text="Esc 或点任意处关闭", bg=ui.BG, fg=ui.TEXT3,
+                 font=(ui.FONT, 8)).pack(pady=(10, 0))
+        top.bind("<Escape>", lambda _e: top.destroy())
+        for child in box.winfo_children():
+            child.bind("<Button-1>", lambda _e: top.destroy())
+        top.update_idletasks()
+        try:
+            x = self.root.winfo_rootx() + (self.root.winfo_width()
+                                           - top.winfo_width()) // 2
+            y = self.root.winfo_rooty() + (self.root.winfo_height()
+                                           - top.winfo_height()) // 3
+            top.geometry(f"+{max(0, x)}+{max(0, y)}")
+            top.focus_force()
+        except Exception:
+            pass
 
     def _copy_remote(self) -> None:
         url = self.remote.url
@@ -2200,7 +2583,12 @@ class App:
 
     # ============================================================ 启停
     def _autostart(self) -> None:
-        self.start()
+        """程序启动后不再自动运行 —— 保持停止状态，让用户自己点「开始」。
+
+        之前是启动就自动开采集（_running=True），用户反馈打开就跑
+        浪费资源。现在默认停止，界面上点「开始」才跑。
+        """
+        self._ui_state("● 已停止（点「开始」运行）", "#f87171")
 
     def start(self) -> None:
         if self._running:
@@ -2208,6 +2596,8 @@ class App:
         self._running = True
         self.differ.reset()
         self._ui_state("● 启动中…", "#fbbf24")
+        if self._get("ui.hide_on_start", False):
+            self._show_mini_bar()
 
         threading.Thread(target=self._boot_bg, daemon=True).start()
         threading.Thread(target=self._asr_worker, name="asr-worker", daemon=True).start()
@@ -2215,19 +2605,18 @@ class App:
         self._start_chat_loop()
 
     def _boot_bg(self) -> None:
-        # 1) 模型
-        ok = self.asr.ensure_loaded(on_status=lambda s: self.log(f"[模型] {s}"))
-        if not ok:
-            self.log("[模型] 加载失败：" + (self.asr.load_error or ""))
-            self.log("       先跑 setup.ps1 装依赖，或把 asr.model 改小（base/tiny）。")
-        # 1.5) 云端 ASR 预热：不预热的话第一句话要多等 3 秒（TLS 握手）
         lang = str(self._get("asr.lang_teammates", "en") or "en")
         if self._use_cloud_asr(lang):
             if self.asr_cloud.warmup():
                 self.log(f"[云端ASR] {self.asr_cloud.describe()} 就绪"
                          f"（音频会发送到该服务识别）")
             else:
-                self.log(f"[云端ASR] {self.asr_cloud.last_error}，降级用本地识别")
+                self.log(f"[云端ASR] 预热失败：{self.asr_cloud.last_error}，识别时重试")
+        else:
+            ok = self.asr.ensure_loaded(on_status=lambda s: self.log(f"[模型] {s}"))
+            if not ok:
+                self.log("[模型] 加载失败：" + (self.asr.load_error or ""))
+                self.log("       先跑 setup.ps1 装依赖，或把 asr.model 改小（base/tiny）。")
         # 2) 采集
         self._start_capture()
         # 3) 常用喊话的英文语音先合成好，游戏里命中时零延迟
@@ -2278,6 +2667,62 @@ class App:
         self._chat_stop.set()
         self._ui_state("● 已停止", "#f87171")
         self.log("已停止采集。")
+        self._hide_mini_bar()
+
+    def _show_mini_bar(self) -> None:
+        """隐藏主窗口，显示小悬浮控制条（状态 + 停止 + 点击还原）。"""
+        if getattr(self, "_mini_bar", None):
+            return
+        self.root.withdraw()              # 隐藏主窗口（不渲染 = 不占 CPU）
+        top = tk.Toplevel(self.root)
+        top.title("ValoTalk 控制条")
+        top.resizable(False, False)
+        top.attributes("-topmost", True)
+        top.configure(bg="#1E1E2E")
+
+        frame = tk.Frame(top, bg="#1E1E2E", padx=8, pady=5)
+        frame.pack()
+
+        # 状态指示
+        self._mini_status = tk.Label(
+            frame, text="● 运行中", bg="#1E1E2E", fg="#34d399",
+            font=(ui.FONT, 9, "bold"))
+        self._mini_status.pack(side="left", padx=(0, 10))
+
+        # 停止按钮
+        stop_btn = tk.Label(
+            frame, text="■ 停止", bg="#E5484D", fg="#FFFFFF",
+            font=(ui.FONT, 8, "bold"), padx=8, pady=2, cursor="hand2")
+        stop_btn.pack(side="left", padx=(0, 6))
+        stop_btn.bind("<Button-1>", lambda _e: self.stop())
+
+        # 还原主窗口
+        show_btn = tk.Label(
+            frame, text="▲ 窗口", bg="#3A3A4E", fg="#FFFFFF",
+            font=(ui.FONT, 8, "bold"), padx=8, pady=2, cursor="hand2")
+        show_btn.pack(side="left")
+        show_btn.bind("<Button-1>", lambda _e: self._hide_mini_bar())
+
+        # 定位到屏幕右下角
+        top.update_idletasks()
+        w, h = top.winfo_width(), top.winfo_height()
+        sw = top.winfo_screenwidth()
+        sh = top.winfo_screenheight()
+        top.geometry(f"+{sw - w - 20}+{sh - h - 60}")
+
+        # 使用系统标题栏拖动，不在鼠标移动时重做 Tk 布局。
+        self._mini_bar = top
+
+    def _hide_mini_bar(self) -> None:
+        """隐藏小控制条，还原主窗口。"""
+        if getattr(self, "_mini_bar", None):
+            try:
+                self._mini_bar.destroy()
+            except Exception:
+                pass
+            self._mini_bar = None
+        self.root.deiconify()             # 还原主窗口
+        self.root.lift()
 
     def shutdown(self) -> None:
         try:
@@ -2365,18 +2810,21 @@ class App:
         """按配置选后端。云端失败且允许回退时用本地。"""
         text = ""
         if self._use_cloud_asr(lang):
+            # ★ 云端 ASR 节流：最多每 2 秒上传一次，防止占满上传带宽
+            #   导致游戏掉线（VAN 5001）。队友说话密集时自动丢弃多余请求。
+            now = time.time()
+            if now - getattr(self, "_last_cloud_asr", 0) < 2.0:
+                return ""
+            self._last_cloud_asr = now
             text = self.asr_cloud.transcribe(job.pcm, lang)
             if text:
                 job.asr_backend = "cloud"
             else:
                 err = self.asr_cloud.last_error or "返回空"
-                if self._get("asr.cloud_fallback", True):
-                    now = time.time()
+                if not self._get("asr.cloud_fallback", False):
                     if now - getattr(self, "_cloud_warn_at", 0) > 60:
                         self._cloud_warn_at = now
-                        self.log(f"[云端ASR] 失败（{err}），本次改用本地识别")
-                else:
-                    self.log(f"[云端ASR] 失败：{err}")
+                        self.log(f"[云端ASR] 失败（{err}），跳过这句（未启用本地回退）")
                     return ""
 
         if not text:
@@ -2400,6 +2848,14 @@ class App:
             if fixed != text:
                 self.log(f"[纠错] {text} → {fixed}")
                 text = fixed
+
+        # 英文报点术语纠正（To A long 听成 To a law 这类）。
+        # 改是在后端 transcribe() 里做的（云端/本地各一处），这里只负责记录，
+        # 让用户在日志里看得见「我纠了什么」，不然会以为听错了。
+        src = self.asr_cloud if job.asr_backend == "cloud" else self.asr
+        corr = getattr(src, "last_corrections", None) or []
+        if corr:
+            self.log("[术语] " + "，".join(f"{a} → {b}" for a, b in corr))
 
         job.detected_lang = lang if job.asr_backend == "cloud" else \
             (getattr(self.asr, "last_language", None) or lang)
@@ -2434,11 +2890,25 @@ class App:
         if job.kind == "teammates":
             if not self.flags["team"]:
                 return
+            # ★ 按进程过滤：游戏没在播音频时跳过（排除 Discord/音乐）
+            if not self.audio_filter.is_game_active():
+                return
+            # ★ 特工台词过滤：短句 + 无报点特征 = 游戏内置语音
+            if is_agent_voice(job.text):
+                return
             src = job.detected_lang or self._get("asr.lang_teammates", "en") or "en"
             tag = ""
             if job.asr_backend == "cloud":
                 tag = "〔云〕"
             zh = self.translator.translate(job.text, src, "zh-CN")
+            # ★ LLM 判定这是游戏配音（特工台词/系统播报）→ 翻译层返回 [SKIP]
+            #   规则表只能枚举高频条目，上千条特工语音靠它兜底。
+            #   误杀队友的话可以在配置里关掉 ocr.skip_game_audio。
+            if zh and bool(self._get("ocr.skip_game_audio", True)):
+                tok = zh.strip().upper().strip("[]【】（）() ")
+                if tok in ("SKIP", "跳过"):
+                    self.log(f"[跳过] 疑似游戏配音：{job.text}")
+                    return
             shown = zh or "（翻译失败）" + job.text
             self.log(f"队友：{job.text} → {zh} {tag}".rstrip())
             self._overlay("队友", shown, job.text if zh else "")
@@ -2452,8 +2922,19 @@ class App:
             if not out:
                 self.log(f"[翻译失败] {job.text}")
                 return
+            # ★ 剪贴板模式：只复制到剪贴板，不发语音（不调 TTS）
+            if getattr(self, "_me_clip_only", False):
+                self._me_clip_only = False
+                self._ui_call(self, "_put_clipboard", out)
+                self.log(f"我：{job.text} → {out}（已复制，Ctrl+V 发聊天）")
+                return
             self.log(f"我：{job.text} → {out}")
             self._overlay("我", out, job.text)
+            # ★ 自动复制到剪贴板：用户按 Ctrl+V 就能发到游戏聊天框。
+            #   比模拟按键可靠 —— Ctrl+V 不受 UIPI 完整性级别限制，
+            #   不需要管理员权限（模拟 V 键则需要）。
+            if bool(self._get("translate.copy_to_clipboard", True)):
+                self._ui_call(self, "_put_clipboard", out)
             self.tts.speak(out)
         elif job.kind == "chat":
             if not self.flags["chat"] or not job.text:
@@ -2491,6 +2972,20 @@ class App:
             if not self.flags["chat"] or not region or region[2] <= region[0]:
                 time.sleep(0.4)
                 continue
+            # ★ 游戏不在前台（用户切去网页/聊天/桌面）时暂停截屏 + OCR。
+            #   ValoTalk 自己的窗口不算游戏前台 —— 用户在看 ValoTalk 时
+            #   不需要聊天翻译，切回游戏再恢复。
+            # 游戏不在前台时暂停截屏 + OCR。
+            # 检测失败时不暂停（宁可多跑也不要漏翻译）。
+            try:
+                hwnd_app = winapi.top_level_hwnd(self.root)
+                fg = winapi.is_foreground(hwnd_app)
+                if fg is True:
+                    idle += 1
+                    time.sleep(1.0)
+                    continue
+            except Exception:
+                pass
             img = self.ocr.grab(region)
             if img is None:
                 miss += 1
@@ -2499,6 +2994,21 @@ class App:
                 time.sleep(interval / 1000.0)
                 continue
             miss = 0
+            # ★ 先比对截屏：99% 的帧画面没变化，直接跳过 OCR（930ms CPU）。
+            #   用小图 hash 比对，快到可以忽略（~0.1ms）。
+            try:
+                # numpy 的 resize 是原地操作返回 None，不能当 PIL 用。
+                # 用切片降采样 + 均值做快速指纹。
+                small = img[::max(1, img.shape[0] // 32),
+                            ::max(1, img.shape[1] // 32)]
+                cur_hash = hash(small.tobytes())
+                if cur_hash == getattr(self, "_chat_last_hash", None):
+                    idle += 1
+                    time.sleep(interval / 1000.0)
+                    continue
+                self._chat_last_hash = cur_hash
+            except Exception:
+                pass
             lines = self.ocr.read_lines(img)
             fresh = self.differ.push(lines)
             # 只翻玩家说的话；系统广播（下包/回合/上线提示）整行无视
@@ -2707,6 +3217,11 @@ class App:
             f"当前版本 v{__version__}，没有可用的更新。", kind="ok")
 
     def _overlay(self, tag: str, text: str, original: str = "") -> None:
+        # 英文队友一口气报三条（"Two B main, spike spotted, rotate B"）时，
+        # 译文挤成一行很难扫。拆成多行，一行一个意思。
+        # 只对英文源拆 —— 中文队友的话本来就是一个整句，拆了反而碎。
+        if tag == "队友" and original and callouts.looks_english(original):
+            text = _split_calls(text)
         self._ui_call(self.overlay, "add", tag, text, original)
 
     def _ui_state(self, text: str, color: str) -> None:

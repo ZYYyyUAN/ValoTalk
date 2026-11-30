@@ -35,6 +35,7 @@ REQUIRED_IMPORTS = (
     "numpy",
     ("requests", "requests"),
     ("soundcard", "soundcard"),
+    ("pycaw.pycaw", "pycaw"),
     ("faster_whisper", "faster-whisper"),
     ("edge_tts", "edge-tts"),
     ("mss", "mss"),

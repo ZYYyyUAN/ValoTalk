@@ -15,15 +15,18 @@ def main() -> None:
     parser.add_argument('--screenshots', action='store_true')
     args = parser.parse_args()
 
+    import tkinter as tk
     from valotalk.config import CONFIG
     CONFIG.save = lambda: None
     from valotalk.app import App
     from valotalk import ui_theme as ui
 
     for name in ('_bind_hotkeys', '_start_remote', '_autostart',
-                 '_check_permission', '_check_update_async'):
+                 '_check_permission', '_check_update_async',
+                 '_load_thanks', '_maybe_prompt_cloud_asr'):
         setattr(App, name, lambda self: None)
     app = App()
+    app.root.deiconify()
     errors = []
     app.root.report_callback_exception = lambda *error: errors.append(str(error))
 
@@ -59,6 +62,11 @@ def main() -> None:
 
 
     try:
+        original_clipboard = None
+        try:
+            original_clipboard = app.root.clipboard_get()
+        except tk.TclError:
+            pass
         if args.capture:
             # 测采集负载，不把测试期间的系统声音送到云端识别。
             app.flags['team'] = False
@@ -92,7 +100,10 @@ def main() -> None:
             settle(100)
         assert app._page_canvas.yview() == saved, 'Page scroll position changed'
         assert not unmapped, unmapped
-        assert all(page.winfo_ismapped() for page in pages)
+        print('mapping state:', app.root.state(), 'root:', app.root.winfo_ismapped(),
+              'hosts:', [(k, host.winfo_ismapped(), canvas.winfo_ismapped(), inner.winfo_ismapped())
+                         for k, (host, inner, canvas) in app._page_views.items()], flush=True)
+        assert all(page.winfo_ismapped() for page in pages), [(str(p), p.winfo_ismapped(), p.winfo_geometry()) for p in pages]
         print('page stacking / scroll preservation: PASS', flush=True)
         measure('resize', lambda: app.root.geometry('1160x870'))
         measure('scroll', lambda: app._page_canvas.yview_scroll(3, 'units'))
@@ -109,7 +120,32 @@ def main() -> None:
         assert not app.root.bind('<Motion>'), 'Custom resize handler remains'
         assert not errors, errors
         print('callbacks/hover/layout/move/restore: PASS', flush=True)
+        if not args.capture:
+            # 只验证启动窗口行为，不开启音频、模型与工作队列。
+            for name in ('_boot_bg', '_asr_worker', '_post_worker', '_start_chat_loop'):
+                setattr(app, name, lambda: None)
+            app._set('ui.hide_on_start', False, save=False)
+            app.start()
+            settle(200)
+            assert app.root.winfo_viewable(), 'Start unexpectedly hid main window'
+            app.stop()
+            app._set('ui.hide_on_start', True, save=False)
+            app.start()
+            settle(200)
+            assert not app.root.winfo_viewable()
+            assert app._mini_bar.winfo_viewable()
+            assert not app._mini_bar.overrideredirect(), 'Mini bar lost native frame'
+            app._hide_mini_bar()
+            settle(200)
+            assert app.root.winfo_viewable()
+            app.stop()
+            app._put_clipboard('定制合并剪贴板测试')
+            assert app.root.clipboard_get() == '定制合并剪贴板测试'
+            print('optional mini bar / native restore / clipboard: PASS', flush=True)
     finally:
+        if original_clipboard is not None:
+            app.root.clipboard_clear()
+            app.root.clipboard_append(original_clipboard)
         app.shutdown()
 
 

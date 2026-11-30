@@ -10,7 +10,7 @@
 更新流程：
   1. check()      后台读远端 __version__，和本地比
   2. download()   把 valotalk/*.py + run.bat 拉到 cache/update/staging/
-  3. apply()      备份当前版本 → 覆盖 → 下次启动生效
+  3. apply()      定制版拒绝覆盖；更新需在 Git 分支中合并验证
 
 不碰 config.json / models / cache / logs。
 """
@@ -54,6 +54,8 @@ UPDATE_FILES = [
     "valotalk/app.py",
     "valotalk/asr.py",
     "valotalk/asr_cloud.py",
+    "valotalk/audio_filter.py",
+    "valotalk/callouts.py",
     "valotalk/capture.py",
     "valotalk/config.py",
     "valotalk/envcheck.py",
@@ -71,6 +73,8 @@ UPDATE_FILES = [
     # 附带图片资源；主面板不再使用背景图。
     "valotalk/assets/bg.png",
     "valotalk/assets/sponsor.png",
+    "valotalk/assets/thanks.csv",
+    "valotalk/assets/thanks.json",
     "run.bat",
     "README.md",
     "CHANGELOG.md",
@@ -162,16 +166,22 @@ class Updater:
 
     # ---------- 检查 ----------
     def channel(self) -> str:
-        """当前更新线路：stable / lite。
+        """当前更新线路：stable / beta / lite。
 
-        线路只是「看哪一串 release」，不改代码：轻量版是同一个仓库里
-        带 -lite 后缀的 tag，装完之后本地配置记得住自己的外观档位。
+        线路只是「看哪一串 release」，不改代码：
+        - stable：只更新到正式版（无 -beta/-lite 后缀的 tag）
+        - beta：更新到正式版或 Beta 版（无 -lite 后缀的 tag）
+        - lite：更新到轻量版（带 -lite 后缀的 tag）
         """
         try:
-            v = str(self._get("update.channel", "stable") or "stable")
+            v = str(self._get("update.channel", "stable") or "stable").lower()
         except Exception:
             v = "stable"
-        return "lite" if v.lower().startswith("lite") else "stable"
+        if v.startswith("lite"):
+            return "lite"
+        if v.startswith("beta"):
+            return "beta"
+        return "stable"
 
     def check(self, timeout: float = 12.0) -> UpdateInfo | None:
         """有新版返回 UpdateInfo，已最新/失败返回 None。
@@ -269,7 +279,13 @@ class Updater:
             picked = [v for v in versions if v.lower().endswith("-lite")]
             return picked or [v for v in versions
                               if not v.lower().endswith("-lite")]
-        return [v for v in versions if not v.lower().endswith("-lite")]
+        if ch == "beta":
+            # Beta 线：正式版 + Beta 版（排除 lite）
+            return [v for v in versions if not v.lower().endswith("-lite")]
+        # stable：只看正式版（排除 beta 和 lite）
+        return [v for v in versions
+                if not v.lower().endswith(("-lite", "-beta"))
+                and "-beta" not in v.lower()]
 
     def _latest_from_github(self, timeout: float) -> tuple[str, bool] | None:
         """从 GitHub Releases API 取最新非草稿版本的 (版本号, 是否预发布)。
@@ -463,41 +479,13 @@ class Updater:
 
     # ---------- 应用 ----------
     def apply(self, staging: Path | None = None) -> bool:
-        """备份当前 valotalk/ 后覆盖。返回是否成功。"""
-        staging = staging or self._staging
-        if not staging.exists():
-            self.last_error = "没有已下载的更新"
-            return False
-
-        old = self.local_version()
-        backup = self._cache_dir / "backup" / old
-        try:
-            if backup.exists():
-                shutil.rmtree(backup, ignore_errors=True)
-            backup.parent.mkdir(parents=True, exist_ok=True)
-            shutil.copytree(ROOT / "valotalk", backup / "valotalk")
-            if (ROOT / "run.bat").exists():
-                shutil.copy2(ROOT / "run.bat", backup / "run.bat")
-        except Exception as exc:
-            self.last_error = f"备份失败，已中止：{exc}"
-            return False
-
-        done: list[str] = []
-        try:
-            for rel in (staging.rglob("*")):
-                if not rel.is_file():
-                    continue
-                target = ROOT / rel.relative_to(staging)
-                target.parent.mkdir(parents=True, exist_ok=True)
-                shutil.copy2(rel, target)
-                done.append(str(rel.relative_to(staging)))
-        except Exception as exc:
-            self.last_error = f"覆盖到一半失败：{exc}（备份在 {backup}）"
-            self.log(f"[更新] 可用备份回滚：{backup}")
-            return False
-
-        self.log(f"[更新] 已覆盖 {len(done)} 个文件，备份在 {backup}")
-        return True
+        """定制版只检查和下载，禁止上游源码覆盖本地修改。"""
+        self.last_error = (
+            "当前为本地定制版，禁止直接覆盖源码。"
+            "已下载的上游源码仅供合并；请在定制分支中合并、验证后更新。"
+        )
+        self.log(f"[更新] {self.last_error}")
+        return False
 
     def cleanup(self) -> None:
         shutil.rmtree(self._staging, ignore_errors=True)

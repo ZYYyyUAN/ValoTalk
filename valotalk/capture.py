@@ -85,8 +85,59 @@ def list_outputs() -> list[dict]:
     return out
 
 
+# 虚拟声卡关键词（真正能当"虚拟麦克风"用的那种）
+# ⚠️ 不要放 nvidia / steam streaming —— 那些是显示器的音频输出，
+#    声音送进去游戏根本收不到。
+_VIRTUAL_HINTS = ("cable", "voicemeeter", "虚拟", "vb-audio", "mixline")
+
+
+def is_virtual(name: str) -> bool:
+    """这个设备名是不是虚拟声卡/虚拟设备。"""
+    low = (name or "").lower()
+    return any(k in low for k in _VIRTUAL_HINTS)
+
+
+def list_real_outputs() -> list[dict]:
+    """真实输出设备（扬声器/耳机），排除虚拟声卡。游戏输出用这个。"""
+    out = []
+    seen = set()
+    for spk in _safe(lambda: sc.all_speakers(), []) or []:
+        name = spk.name or ""
+        if is_virtual(name) or name in seen:
+            continue
+        seen.add(name)
+        out.append({"name": name, "id": spk.id, "kind": "output"})
+    return out
+
+
+def list_virtual_outputs() -> list[dict]:
+    """虚拟输出设备（CABLE Input 等）。TTS 输出用这个 —— 声音要送进虚拟线缆。"""
+    out = []
+    seen = set()
+    for spk in _safe(lambda: sc.all_speakers(), []) or []:
+        name = spk.name or ""
+        if not is_virtual(name) or name in seen:
+            continue
+        seen.add(name)
+        out.append({"name": name, "id": spk.id, "kind": "output"})
+    return out
+
+
+def list_real_inputs() -> list[dict]:
+    """真实麦克风，排除虚拟设备。我的麦克风用这个。"""
+    out = []
+    seen = set()
+    for mic in _safe(lambda: sc.all_microphones(include_loopback=False), []) or []:
+        name = mic.name or ""
+        if is_virtual(name) or name in seen:
+            continue
+        seen.add(name)
+        out.append({"name": name, "id": mic.id, "kind": "input"})
+    return out
+
+
 def list_inputs() -> list[dict]:
-    """所有真实输入设备（麦克风）。"""
+    """所有输入设备（含虚拟），保持兼容用。界面上用的是 list_real_inputs。"""
     out = []
     for mic in _safe(lambda: sc.all_microphones(include_loopback=False), []) or []:
         out.append({"name": mic.name, "id": mic.id, "kind": "input"})

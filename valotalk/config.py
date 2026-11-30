@@ -15,6 +15,7 @@ LOG_DIR = ROOT / "logs"
 
 DEFAULTS: dict = {
     "asr": {
+        "cloud_prompted": False,         # 是否已提示过「云端识别更省 CPU」
         "model": "small",              # tiny / base / small / medium
         "device": "auto",              # auto / cuda / cpu
         "compute_type": "auto",        # auto / float16 / int8 / int8_float16
@@ -44,9 +45,13 @@ DEFAULTS: dict = {
         #                                openai 兼容沿用翻译栏的 model
         "cloud_api_key": "",           # 留空 = 用翻译栏的 api_key
         "cloud_timeout": 30,
-        "cloud_fallback": True,        # 云端失败时自动退回本地
+        "cloud_fallback": False,        # 云端失败时回退本地 whisper。
+                                         # ★ 游戏时禁用：本地 whisper 吃满 CPU
+                                         #   会直接导致画面卡死（只能长按重启）。
+                                         #   真要回退就手动改成 True。        # 云端失败时自动退回本地
     },
     "audio": {
+        "game_process": "",            # 留空不过滤进程
         "game_output_device": "",      # 游戏声音输出（loopback 采集源，通常=耳机）
         "mic_device": "",              # 我的麦克风
         "tts_output_device": "",       # 播放给游戏（VB-Audio Cable Input）
@@ -85,6 +90,7 @@ DEFAULTS: dict = {
         "llm": {"profile": "", "model": "qwen-plus", "enabled": True},
     },
     "translate": {
+        "copy_to_clipboard": True,       # 我的语音译文复制到剪贴板
         "backend": "auto",             # auto / llm / bing / google
         "google_endpoint": "https://translate.googleapis.com/translate_a/single",
         "proxy": "",                   # 有梯子填 http://127.0.0.1:7890，Google 会更准
@@ -105,13 +111,15 @@ DEFAULTS: dict = {
         "engine": "auto",              # auto / rapidocr / winrt
         "region": [0, 0, 0, 0],        # [x1,y1,x2,y2]，全 0 表示未设置
         "interval_ms": 2500,           # 聊天扫描间隔；抓屏会读回显存，别太勤
-        "idle_backoff_max": 4.0,       # 连续没新消息时间隔最多拉长到几倍
+        "idle_backoff_max": 8.0,       # 连续没新消息时间隔最多拉长到几倍
         # OCR 线程数：1=省 CPU(829ms) 2=平衡(650ms) 4=最快(625ms)
         # 墙钟越短聊天译文出得越快，但 CPU 总量成倍涨（打游戏会掉帧）
         "onnx_threads": 2,
         "min_confidence": 0.50,
         "max_lines": 10,
         "translate": True,
+        "skip_game_audio": True,         # 让 LLM 判断「这是游戏配音」时输出 [SKIP]
+                                         # 不翻译。误杀队友的话关掉它
     },
     "tts": {
         "engine": "edge",              # edge / sapi
@@ -129,6 +137,8 @@ DEFAULTS: dict = {
         "toggle_click_through": "f3",
         "clear_overlay": "f4",
         "toggle_mute_outgoing": "f5",
+        "review_subtitles": "f6",      # 回看最近几条字幕
+        "ptt_clip": "f7",              # 说中文 → 复制译文到剪贴板（不发语音）
     },
     "remote": {
         "enabled": False,              # 手机遥控（局域网 HTTP），默认关，面板上可开
@@ -158,6 +168,7 @@ DEFAULTS: dict = {
     },
     "ui": {
         "panel_on_top": True,
+        "hide_on_start": False,        # 开始采集后是否隐藏主窗口并显示迷你控制条
     },
     "update": {
         "enabled": True,               # 软件内自动更新
