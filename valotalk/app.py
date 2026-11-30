@@ -209,12 +209,8 @@ class App:
             port=int(self._get("remote.port", 8765) or 8765),
             token=str(self._get("remote.token", "") or ""),
         )
-        # 渲染档位必须在建控件之前定好：控件构造时就会按档位画图
-        ui.set_mode(str(self._get("ui.render_mode", "glass") or "glass"))
         self._build_ui()
         self._bind_hotkeys()
-        # 注意：这几个必须在 _build_ui() 之后初始化 —— _build_ui 末尾会把
-        # _frameless 设成 True（去掉标题栏成功时）。放到前面会被覆盖回 False。
 
         self.overlay = Overlay(self.root, self._get, self._set)
         if not self._get("overlay.click_through", True):
@@ -237,20 +233,12 @@ class App:
         self.root.after(300, self._autostart)
         self.root.after(4000, self._check_update_async)
         self.root.protocol("WM_DELETE_WINDOW", self.shutdown)
-        # 无标题栏状态由 _build_ui 末尾设置（strip_caption 成功才置 True），
-        # 这里不能写死 False，否则会把那边的结果覆盖掉。
 
     # ============================================================ UI
     def _build_ui(self) -> None:
         self.root = tk.Tk()
         self.root.title(f"ValoTalk v{__version__} · 无畏契约实时翻译")
-        # 无标题栏相关状态：必须在方法开头就建好，后面各处会读
-        self._frameless = False        # 末尾 strip_caption 成功才置 True
-        self._is_maximized = False
-        self._restore_geo = ""
-        self._aspect_busy = False
-        self._last_region_size = None  # 上次裁圆角时的窗口尺寸
-        # 固定 4:3：初始 1024×768，最小 880×660；缩放时由 _lock_aspect 强制比例
+        # 初始 1024×768，最小 880×660；允许系统自由缩放。
         # 高度取 768 是因为配置页卡片叠起来实测需要 ~660px 内容区，
         # 720 高会溢出 30 多像素、底部 dock 被裁。
         self.root.geometry("1024x768")
@@ -260,83 +248,11 @@ class App:
         if self._get("ui.panel_on_top", True):
             self.root.attributes("-topmost", True)
 
-        # 4:3 宽高比锁定：判断用户主要在拉宽还是拉高，按变化更大的维度
-        # 修正另一个维度，保证 width:height 恒为 4:3
-        self._last_w, self._last_h = 960, 720
 
-        def _lock_aspect(_e=None) -> None:
-            # 绑定到 root 的 <Configure> 会收到所有子控件的事件（Tk 事件传播），
-            # 只处理窗口自身（widget 是 root）的那一次，其余直接忽略。
-            if _e is not None and getattr(_e, "widget", None) is not self.root:
-                return
-            # 最大化时不要锁比例：屏幕是 16:9，硬扳 4:3 会和 SetWindowPos
-            # 互相拉扯（Configure → geometry → Configure …），界面直接卡死
-            if getattr(self, "_is_maximized", False):
-                return
-            # 同一轮里被自己 geometry 触发的回调不再递归
-            if getattr(self, "_aspect_busy", False):
-                return
-            w = self.root.winfo_width()
-            h = self.root.winfo_height()
-            if w < 4 or h < 4:
-                return
-            if abs(w - self._last_w) >= abs(h - self._last_h):
-                want_h = int(round(w * 3 / 4))
-                if abs(h - want_h) > 1:
-                    self._aspect_busy = True
-                    try:
-                        self.root.geometry(f"{w}x{want_h}")
-                    finally:
-                        self.root.after(30, self._clear_aspect_busy)
-            else:
-                want_w = int(round(h * 4 / 3))
-                if abs(w - want_w) > 1:
-                    self._aspect_busy = True
-                    try:
-                        self.root.geometry(f"{want_w}x{h}")
-                    finally:
-                        self.root.after(30, self._clear_aspect_busy)
-            self._last_w, self._last_h = w, h
-
-        self.root.bind("<Configure>", _lock_aspect, add=True)
-
-        # 背景渐变：纯平底色显得死板，竖向渐变有纵深
-        self._bg_canvas = tk.Canvas(self.root, highlightthickness=0, bd=0,
-                                    bg=ui.BG)
-        self._bg_canvas.place(x=0, y=0, relwidth=1, relheight=1)
-        self._bg_photo = None
-
-        def _paint_bg(_e=None):
-            if ui.is_lite():
-                # 简约档没有壁纸，整窗一块底色就够，省掉每次改尺寸的缩放
-                self._bg_canvas.delete("bg")
-                return
-            w = self.root.winfo_width()
-            h = self.root.winfo_height()
-            if w < 4 or h < 4:
-                return
-            ph = ui.bg_gradient(w, h)
-            self._bg_photo = ph
-            self._bg_canvas.delete("bg")
-            self._bg_canvas.create_image(0, 0, anchor="nw", image=ph, tags="bg")
-            self._bg_canvas.tag_lower("bg")
-
-        # add=True：不能替换掉前面 _lock_aspect 的绑定，否则 4:3 锁定会失效
-        self.root.bind("<Configure>", _paint_bg, add=True)
-        self.root.after(60, _paint_bg)
-
-        # 最底层就是壁纸本身：不叠任何玻璃色，让所有内容都「浮」在它上面。
-        # 之前用 glass=True 会给整窗盖一层灰，背景就全被压住了。
-        outer = ui.GradientPane(self.root, image=True, radius=ui.WIN_RADIUS)
+        outer = ui.FlatPane(self.root)
         outer.pack(fill="both", expand=True, padx=0, pady=0)
 
-        # ---------------- 顶部一栏 ----------------
-        # 顶栏是悬浮玻璃。这里权重给到 0.72 —— 里面的 Label 不能透明、
-        # 只能用固定底色，玻璃太透的话每块 Label 都会浮出一个白方块。
-        head = ui.GradientPane(outer, glass=True, radius=14,
-                               layers=((ui.CARD, 0.72),),
-                               edge=0.06, highlight=0.16,
-                               blur=5.0, edge_color="#B4B4BE")
+        head = ui.FlatPane(outer)
         head.pack(fill="x", pady=(10, 8), padx=14)
 
         tk.Label(head, text="ValoTalk", bg=ui.HEAD_BG, fg=ui.TEXT,
@@ -371,21 +287,6 @@ class App:
                                   font=(ui.FONT, 9))
         self.meter_lbl.pack(side="left", padx=(8, 0))
 
-        # ---- 窗口按钮（去标题栏后系统按钮没了，自己画三个）----
-        # ⚠️ 必须最先 pack：pack(side="right") 是先创建的靠最右边缘，
-        # 放到后面创建会被「模型/停止/开始」推到左边去
-        self._win_btns = []
-        for name, tip, cmd in (
-            ("close", "关闭", self._on_close_click),
-            ("max", "最大化", self._toggle_maximize),
-            ("min", "最小化", self._minimize),
-        ):
-            b = ui.WinButton(head, name, command=cmd, bg=ui.HEAD_BG)
-            b.pack(side="right", padx=(2, 0), pady=(6, 0))
-            self._win_btns.append(b)
-        # pack 顺序是反的（先 pack 的在最右），列表顺序调回来方便后面取
-        self._win_btns.reverse()
-
         ui.RoundButton(head, "▶ 开始", command=self.start, width=86, height=32,
                        fill=ui.BLUE, bold=True, bg=ui.HEAD_BG).pack(
             side="right", padx=(10, 0))
@@ -401,104 +302,56 @@ class App:
         tk.Label(head, text="模型", bg=ui.HEAD_BG, fg=ui.TEXT2,
                  font=(ui.FONT, 9)).pack(side="right", padx=(12, 5))
 
-        # ---- 拖动 & 双击最大化 ----
-        # 只绑在 head 本身和文字 Label 上；RoundButton/RoundCombo 是 Canvas，
-        # 事件到不了这里，不会误触发拖动
-        self._drag_off = None
-        self._drag_moved = False
-
-        def _drag_start(e):
-            if not getattr(self, "_frameless", False):
-                return
-            self._drag_off = (e.x_root - self.root.winfo_x(),
-                              e.y_root - self.root.winfo_y())
-            self._drag_moved = False
-
-        def _drag_move(e):
-            if not self._drag_off:
-                return
-            dx = e.x_root - self.root.winfo_x() - self._drag_off[0]
-            dy = e.y_root - self.root.winfo_y() - self._drag_off[1]
-            if abs(dx) + abs(dy) > 2:
-                self._drag_moved = True
-            self.root.geometry(
-                f"+{e.x_root - self._drag_off[0]}+{e.y_root - self._drag_off[1]}")
-
-        def _drag_end(_e):
-            self._drag_off = None
-
-        def _head_dblclick(_e):
-            if getattr(self, "_frameless", False):
-                self._toggle_maximize()
-
-        for w in (head,):
-            w.bind("<Button-1>", _drag_start)
-            w.bind("<B1-Motion>", _drag_move)
-            w.bind("<ButtonRelease-1>", _drag_end)
-            w.bind("<Double-Button-1>", _head_dblclick)
-
-        # head 里的纯文字 Label 也要能拖（它们是 Frame 子控件，不绑就点不动）
-        _head_children = list(head.winfo_children())
-
-        def _bind_drag(widgets):
-            for w in widgets:
-                cls = ""
-                try:
-                    cls = w.winfo_class()
-                except Exception:
-                    pass
-                if cls == "Label":
-                    w.bind("<Button-1>", _drag_start, add="+")
-                    w.bind("<B1-Motion>", _drag_move, add="+")
-                    w.bind("<ButtonRelease-1>", _drag_end, add="+")
-                    w.bind("<Double-Button-1>", _head_dblclick, add="+")
-
-        _bind_drag(_head_children)
-        self.root.after(200, lambda: _bind_drag(list(head.winfo_children())))
-
-                # ---------------- 主体：左半功能页 + 右半日志 ----------------
-        body = ui.GradientPane(outer, glass=True)
+        body = ui.FlatPane(outer)
         body.pack(fill="both", expand=True, padx=16, pady=0)
 
         # 左半：页面 + 底部 dock
-        left_pane = ui.GradientPane(body, glass=True)
+        left_pane = ui.FlatPane(body)
         left_pane.pack(side="left", fill="both", expand=True, padx=(0, 7))
         self.left_pane = left_pane
 
         # 右半：运行日志（一直在这儿，不跟着页签切）
-        self.log_pane = ui.GradientPane(body, glass=True)
+        self.log_pane = ui.FlatPane(body)
         self.log_pane.pack(side="left", fill="both", expand=True, padx=(7, 0))
 
         # dock 先 pack，占住左半的底部，页面再填上面
         self._build_dock(left_pane)
 
         # ---------------- 分页容器（左半里，内容超高时可滚）----------------
-        self.page_host, self.page_inner = self._scroll_host(left_pane)
+        deck = tk.Frame(left_pane, bg=ui.BG)
+        deck.pack(fill="both", expand=True)
+        deck.rowconfigure(0, weight=1)
+        deck.columnconfigure(0, weight=1)
+        self._page_views = {}
+        for key in ("home", "cfg", "about"):
+            host, inner = self._scroll_host(deck)
+            host.grid(row=0, column=0, sticky="nsew")
+            self._page_views[key] = (host, inner, self._page_canvas)
+        self._active_page = None
 
         # 主页：单列（日志已经挪到右边常驻了）
-        self.page_home = ui.GradientPane(self.page_inner, glass=True)
-        left = ui.GradientPane(self.page_home, glass=True)
+        self.page_home = ui.FlatPane(self._page_views["home"][1])
+        self.page_home.pack(fill="both", expand=True)
+        left = ui.FlatPane(self.page_home)
         left.pack(fill="both", expand=True)
 
         # 配置页：单列（左半只有 ~470px，两列会把输入框挤爆）
-        self.page_cfg = ui.GradientPane(self.page_inner, glass=True)
-        cfg_col = ui.GradientPane(self.page_cfg, glass=True)
+        self.page_cfg = ui.FlatPane(self._page_views["cfg"][1])
+        self.page_cfg.pack(fill="both", expand=True)
+        cfg_col = ui.FlatPane(self.page_cfg)
         cfg_col.pack(fill="both", expand=True)
         cfg_left = cfg_col
         cfg_right = cfg_col
 
-        # 关于页（与主页/配置页一致，套一层中间 GradientPane 再放卡片）
-        self.page_about = ui.GradientPane(self.page_inner, glass=True)
-        about_wrap = ui.GradientPane(self.page_about, glass=True)
+        self.page_about = ui.FlatPane(self._page_views["about"][1])
+        self.page_about.pack(fill="both", expand=True)
+        about_wrap = ui.FlatPane(self.page_about)
         about_wrap.pack(fill="both", expand=True)
         self._build_about_page(about_wrap)
 
         self._show_page("home")
         # 布局稳定后给所有卡片内部着色（营造内部渐变），再补一次防抖动
-        self.root.after(120, self._tint_all_cards)
-        self.root.after(600, self._tint_all_cards)
 
-        # ===== 主页：一个大玻璃卡片，内部用分隔线分区 =====
         home_card = ui.RoundCard(left, pad=16)
         home_card.pack(fill="both", expand=True)
         # 权限告警显示/隐藏后要刷新整个卡片高度（perm_card 指向它）
@@ -640,7 +493,6 @@ class App:
 
         # 识别服务挪到「配置」页了（见下方 card_asr）
 
-        # ===== 配置页：一个大玻璃卡片，内部三个分区 =====
         cfg_card = ui.RoundCard(cfg_left, pad=16)
         cfg_card.pack(fill="both", expand=True)
 
@@ -849,14 +701,7 @@ class App:
 
         log_wrap = tk.Frame(b5, bg=ui.CARD, highlightthickness=0, bd=0)
         log_wrap.pack(fill="both", expand=True)
-        # 用 Canvas 自绘而不是 tk.Text：Text 的 bg 只能纯色，
-        # 会把卡片背后的壁纸挡成一块色板。GlassTextLog 把玻璃图和文字
-        # 画在同一个 Canvas 上，日志区域就是真透明的。
-        # 日志要长期阅读，比普通卡片多叠一点白（0.32 → 0.52）：
-        # 仍然能看到背后图案的轮廓和色调，但文字不会被深色区域吃掉。
-        self.txt = ui.GlassTextLog(
-            log_wrap, radius=0, layers=((ui.CARD, 0.52),),
-            font=(ui.FONT, ui.FS_SMALL), fg=ui.TEXT2, padding=8)
+        self.txt = ui.TextLog(log_wrap, font=(ui.FONT, ui.FS_SMALL), fg=ui.TEXT2, padding=8)
         self.txt.pack(side="left", fill="both", expand=True)
         sb = ttk.Scrollbar(log_wrap, command=self.txt.yview,
                            style="Vertical.TScrollbar")
@@ -865,213 +710,11 @@ class App:
 
         self._refresh_devices(initial=True)
 
-        # Windows 11 窗口圆角 + 深色标题栏（Win10 上这两个调用会静默失败）
-        try:
-            self.root.update_idletasks()
-            hwnd = winapi.top_level_hwnd(self.root)
-            winapi.set_rounded_window(hwnd, winapi.DWMWCP_ROUND)
-            winapi.set_dark_titlebar(hwnd, True)
-            # 去掉系统标题栏，让界面顶到窗口最上沿（head 那条栏接管标题栏职责）
-            if self._get("ui.frameless", True):
-                # remove_resize=True：连 WS_THICKFRAME 一起去掉。
-                # 那个样式会在窗口四周画一圈 7px 的深色系统边框
-                # （实测 RGB≈#2B2B2B），浅色界面上就是顶上那根黑线。
-                # 代价是失去系统级边缘拖拽，用 _bind_resize_edges() 补回来。
-                if winapi.strip_caption(hwnd, remove_resize=True):
-                    self._frameless = True
-                winapi.keep_shadow(hwnd)      # 补回阴影和圆角
-                winapi.set_border_color(hwnd, ui.BG)   # 顶部残余边框染成底色
-            # 大 R 角：DWM 的圆角改不了半径，只能自己裁窗口。
-            # 窗口尺寸变了必须重裁，否则圆角会被拉伸成椭圆。
-            self._round_hwnd = hwnd
-            self._apply_win_radius()
-            # 摘掉 WS_THICKFRAME 后系统不再管边缘拖拽，自己补上
-            if self._frameless:
-                self._bind_resize_edges()
+        # 保留系统标题栏和缩放边框，窗口交互由 Windows 管理。
+        hwnd = winapi.top_level_hwnd(self.root)
+        winapi.set_rounded_window(hwnd, winapi.DWMWCP_ROUND)
+        winapi.set_dark_titlebar(hwnd, False)
 
-            def _resize_region(_e=None):
-                if _e is not None and getattr(_e, "widget", None) is not self.root:
-                    return
-                self.root.after_idle(self._apply_win_radius)
-
-            self.root.bind("<Configure>", _resize_region, add=True)
-        except Exception:
-            pass
-
-    def _apply_win_radius(self) -> None:
-        """按当前尺寸重裁窗口圆角（SetWindowRgn 不会跟着 resize）。
-
-        ⚠️ 必须按尺寸去重：SetWindowRgn 本身会触发 <Configure>，
-        不去重就是「裁 → Configure → 再裁 → …」死循环，窗口会被搞成
-        最小化坐标 (-32000,-32000)。
-        """
-        if not self._get("ui.win_radius", True):
-            return
-        try:
-            hwnd = getattr(self, "_round_hwnd", 0)
-            if not hwnd:
-                return
-            if getattr(self, "_is_maximized", False):
-                return
-            size = (self.root.winfo_width(), self.root.winfo_height())
-            if size[0] < 100 or size[1] < 100:
-                return
-            if size == getattr(self, "_last_region_size", None):
-                return                      # 尺寸没变，别重复裁
-            self._last_region_size = size
-            if not hasattr(self, "_dpi_scale"):
-                self._dpi_scale = self.root.winfo_fpixels("1i") / 96.0
-            winapi.round_window_region(hwnd, ui.WIN_RADIUS, self._dpi_scale)
-        except Exception:
-            pass
-
-    # ============================================================ 窗口控制
-    def _bind_resize_edges(self) -> None:
-        """自绘窗口的边缘拖拽调整大小。
-
-        为什么需要：去标题栏时连 WS_THICKFRAME 一起摘了（它会画那圈
-        7px 深色边框），系统的边缘 resize 就没了。这里在 root 上监听
-        鼠标，靠近边缘 6px 时换光标、按住拖动时改 geometry。
-
-        只处理四条边和四个角，中间区域交给各自的控件。
-        """
-        edge = 6
-        state = {"mode": None, "x": 0, "y": 0, "w": 0, "h": 0,
-                 "px": 0, "py": 0}
-
-        CURSORS = {
-            "l": "size_we", "r": "size_we", "t": "size_ns", "b": "size_ns",
-            "tl": "size_nw_se", "br": "size_nw_se",
-            "tr": "size_ne_sw", "bl": "size_ne_sw",
-            "": "arrow",
-        }
-
-        def _hit(e):
-            """判断鼠标在哪个边缘/角落上。"""
-            w = self.root.winfo_width()
-            h = self.root.winfo_height()
-            x, y = e.x, e.y
-            if x < 0 or y < 0 or x > w or y > h:
-                return ""
-            on_l = x <= edge
-            on_r = x >= w - edge
-            on_t = y <= edge
-            on_b = y >= h - edge
-            if on_t and on_l:
-                return "tl"
-            if on_t and on_r:
-                return "tr"
-            if on_b and on_l:
-                return "bl"
-            if on_b and on_r:
-                return "br"
-            if on_l:
-                return "l"
-            if on_r:
-                return "r"
-            if on_t:
-                return "t"
-            if on_b:
-                return "b"
-            return ""
-
-        def _motion(e):
-            mode = _hit(e)
-            try:
-                self.root.configure(cursor=CURSORS.get(mode, "arrow"))
-            except Exception:
-                pass
-            if state["mode"]:
-                # 正在拖边缘
-                dx = e.x_root - state["px"]
-                dy = e.y_root - state["py"]
-                x, y, w, h = state["x"], state["y"], state["w"], state["h"]
-                m = state["mode"]
-                min_w, min_h = 880, 660
-                if "l" in m:
-                    nw = max(min_w, w - dx)
-                    x = x + (w - nw)
-                    w = nw
-                if "r" in m:
-                    w = max(min_w, w + dx)
-                if "t" in m:
-                    nh = max(min_h, h - dy)
-                    y = y + (h - nh)
-                    h = nh
-                if "b" in m:
-                    h = max(min_h, h + dy)
-                self.root.geometry(f"{w}x{h}+{x}+{y}")
-                state.update(w=w, h=h, x=x, y=y,
-                             px=e.x_root, py=e.y_root)
-
-        def _press(e):
-            mode = _hit(e)
-            if not mode:
-                return
-            state.update(mode=mode,
-                         x=self.root.winfo_x(), y=self.root.winfo_y(),
-                         w=self.root.winfo_width(),
-                         h=self.root.winfo_height(),
-                         px=e.x_root, py=e.y_root)
-
-        def _release(_e=None):
-            state["mode"] = None
-
-        self.root.bind("<Motion>", _motion, add="+")
-        self.root.bind("<ButtonPress-1>", _press, add="+")
-        self.root.bind("<ButtonRelease-1>", _release, add="+")
-
-    def _clear_aspect_busy(self) -> None:
-        """4:3 锁定的防递归标记，隔一轮再放开。"""
-        self._aspect_busy = False
-
-    def _minimize(self) -> None:
-        """最小化。去标题栏后系统按钮没了，走 Win32 而不是 tk 的 iconify，
-        因为 tk 的 iconify 在无标题栏窗口上偶尔会把窗口藏到桌面之外。"""
-        try:
-            hwnd = winapi.top_level_hwnd(self.root)
-            winapi.user32.ShowWindow(winapi.wintypes.HWND(hwnd), 6)  # SW_MINIMIZE
-        except Exception:
-            try:
-                self.root.iconify()
-            except Exception:
-                pass
-
-    def _toggle_maximize(self) -> None:
-        """最大化 / 还原。最大化时按「可用区域」算，别盖住任务栏。"""
-        try:
-            if self._is_maximized:
-                self.root.geometry(self._restore_geo or "960x720+120+80")
-                self._is_maximized = False
-                btns = getattr(self, "_win_btns", [])
-                if btns:
-                    btns[1]._kind = "max"
-                    btns[1]._draw()
-                # 还原后尺寸变了，清掉去重标记才会重新裁圆角
-                self._last_region_size = None
-                self.root.after(80, self._apply_win_radius)
-            else:
-                self._restore_geo = self.root.geometry()
-                # 最大化时撤掉圆角：贴满屏幕还带圆角会露背景，很难看
-                try:
-                    winapi.round_window_region(
-                        getattr(self, "_round_hwnd", 0), 0, 1.0)
-                except Exception:
-                    pass
-                hwnd = winapi.top_level_hwnd(self.root)
-                winapi.maximize_to_work_area(hwnd)
-                self._is_maximized = True
-                btns = getattr(self, "_win_btns", [])
-                if btns:
-                    btns[1]._kind = "restore"
-                    btns[1]._draw()
-        except Exception:
-            pass
-
-    def _on_close_click(self) -> None:
-        self.shutdown()
-
-    # ============================================================ 可滚动容器
     def _scroll_host(self, parent):
         """返回 (容器, 内容框)：内容比可视区高时竖着滚，不需要时滚动条自己藏起来。
 
@@ -1082,11 +725,10 @@ class App:
         # 内部填充容器用直角：圆角由外层 left_pane 承担。若自带圆角，
         # 当 inner 内容没填满视口时，视口圆角外 keep_outside 的浅色背景
         # 会在左下角露出一个三角破绽。
-        host = ui.GradientPane(parent, glass=True, radius=0)
-        host.pack(fill="both", expand=True)
+        host = ui.FlatPane(parent)
 
-        canvas = ui.GradientPane(host, glass=True, radius=0)
-        inner = ui.GradientPane(canvas, glass=True)
+        canvas = ui.FlatPane(host)
+        inner = ui.FlatPane(canvas)
         win = canvas.create_window((0, 0), window=inner, anchor="nw")
 
         # 细滚动条：内容比视口高时才出现。之前被整条去掉了，结果内容溢出
@@ -1094,44 +736,6 @@ class App:
         bar = ui.ThinScrollbar(host, command=canvas.yview)
         canvas.configure(yscrollcommand=bar.set)
 
-        repaint_pending = {"v": False}
-
-        def schedule_repaint():
-            # 简约档没有背景图要对齐，这套「滚动后全树重绘」纯属白烧 CPU；
-            # 而且 do() 里的 canvas.update_idletasks() 会被空闲任务反复唤醒，
-            # 在简约档下直接表现为滚轮一滚就卡死。整段跳过。
-            if ui.is_lite():
-                return
-            # 滚动后 inner 物理位置变了，让整棵内容树按新位置重新裁剪背景，
-            # 于是背景在视口上保持固定，只有卡片（内容）滚动，也不会露底色。
-            # 防抖：连续滚轮事件只在几何稳定后重绘一次，避免逐控件闪烁/残影。
-            if repaint_pending["v"]:
-                return
-            repaint_pending["v"] = True
-
-            def do():
-                repaint_pending["v"] = False
-                if ui.is_lite():
-                    return
-                try:
-                    canvas.update_idletasks()
-                    self._repaint_tree(inner)
-                except Exception:
-                    pass
-            try:
-                self.root.after(1, do)
-            except Exception:
-                pass
-
-        def on_yview(first, last):
-            # 驱动滚动条滑块，同时让背景在视口固定（内容滚，背景不滚）
-            try:
-                bar.set(first, last)
-            except Exception:
-                pass
-            schedule_repaint()
-
-        canvas.configure(yscrollcommand=on_yview)
         canvas.pack(side="left", fill="both", expand=True)
 
         def sync(_e=None):
@@ -1153,7 +757,6 @@ class App:
         def wheel(e):
             if inner.winfo_reqheight() > canvas.winfo_height() + 2:
                 canvas.yview_scroll(-1 if e.delta > 0 else 1, "units")
-                schedule_repaint()
 
         inner.bind("<Configure>", sync, add=True)
         canvas.bind("<Configure>", on_canvas, add=True)
@@ -1163,54 +766,17 @@ class App:
         self._page_canvas = canvas
         return host, inner
 
-    def _repaint_tree(self, w) -> None:
-        """递归让容器按当前实际位置重新渲染含背景的玻璃图。
-
-        滚动 / 移动后控件位置变化，GradientPane 与 RoundCard 各自重新从
-        原始背景图裁剪，背景在屏幕上保持固定，避免露底色或背景错位。
-
-        简约档里没有背景图要"对齐"，整棵树重绘纯属白花 CPU —— 尤其滚动时
-        每滚一下就要走一遍，低配机上就是卡顿的来源。直接跳过。
-        """
-        if ui.is_lite():
-            return
-        if isinstance(w, ui.GradientPane):
-            try:
-                w._paint()
-            except Exception:
-                pass
-        if isinstance(w, ui.RoundCard):
-            try:
-                w._redraw()
-                w.tint()
-            except Exception:
-                pass
-        for c in w.winfo_children():
-            self._repaint_tree(c)
-
     # ============================================================ 底部 dock
     # 三个页签：主页 / 配置 / 关于。图标全用 Canvas 画（不依赖字体图标，
     # 换台没有 emoji 字体的机器也不会变成方块）。
     DOCK_ITEMS = (("home", "主页"), ("cfg", "配置"), ("about", "关于"))
 
     def _build_dock(self, parent) -> None:
-        # wrap 只负责占住底部一行并居中 dock：用 image 模式显示原始背景、
-        # 不叠玻璃，避免它和圆角 dock 形成两层玻璃。
-        # wrap 必须和它所在的容器同色：用 image=True 会直接画壁纸原色，
-# 而 left_pane 是叠了灰玻璃的 —— 两者差一层，dock 左右就会露一条蓝带。
-        wrap = ui.GradientPane(parent, glass=True, radius=0,
-                               layers=ui.PANEL_LAYERS)
+        wrap = ui.FlatPane(parent)
         wrap.pack(side="bottom", fill="x", pady=(8, 4))
         # 只放图标，不放文字 —— 高度压到 54，宽度按图标间距算
         self._dock_w = 220
-        # dock 本身是一个圆角玻璃悬浮栏：明确的圆角胶囊外形 + 玻璃材质，
-        # 圆角外保留原始背景，像卡片一样浮在背景上。
-        self.dock = ui.GradientPane(wrap, glass=True, radius=24,
-                                    layers=((ui.CARD, 0.66),), edge=0.09,
-                                    blur=5.0, edge_color="#9A9AA6",
-                                    keep_outside=True,
-                                    outside_layers=ui.PANEL_LAYERS,
-                                    height=54, width=self._dock_w)
+        self.dock = ui.FlatPane(wrap, height=54, width=self._dock_w)
         self.dock.pack(anchor="center")
         self.dock.bind("<Button-1>", self._dock_click)
         self.dock.bind("<Motion>", self._dock_motion)
@@ -1237,7 +803,6 @@ class App:
 
     def _draw_dock(self, hover_key: str = "") -> None:
         cv = self.dock
-        # 只清前景，保留 GradientPane 自身渲染的透明玻璃底（背景可见）
         cv.delete("dockfg")
         h = 54
         w = self._dock_w
@@ -1247,8 +812,6 @@ class App:
             hover = key == hover_key
             if active:
                 # 选中：淡蓝圆角垫片。用矢量多边形而不是图片 ——
-                # 图片版 glass_image 的圆角外只能填一个固定色，和 dock
-                # 自己的渐变底永远对不上，四角就会露出灰块
                 self._round_rect(cv, cx - 24, 7, cx + 24, 47, 14,
                                  fill="#D8E7FF", outline="", tags="dockfg")
             elif hover:
@@ -1334,28 +897,17 @@ class App:
             self._show_page(key)
 
     def _show_page(self, key: str) -> None:
-        """切页：藏掉其它两页，只 pack 当前页。"""
-        pages = {"home": self.page_home, "cfg": self.page_cfg, "about": self.page_about}
-        page = pages.get(key)
-        if page is None:
+        """每页保留自己的布局和滚动容器，切页只改变层级。"""
+        if key == self._active_page:
             return
-        for k, p in pages.items():
-            if k != key:
-                p.pack_forget()
-        if not page.winfo_manager():
-            page.pack(fill="both", expand=True)
-        self._current_page = key
-        # 切页回到顶部，避免沿用上一页的滚动位置；再重绘让背景在视口固定
-        try:
-            self._page_canvas.yview_moveto(0)
-            self.root.after(2, lambda: self._repaint_tree(self._page_canvas))
-        except Exception:
-            pass
+        host, inner, canvas = self._page_views[key]
+        tk.Misc.tkraise(host)
+        self.page_host, self.page_inner, self._page_canvas = host, inner, canvas
+        self._active_page = self._current_page = key
         self._draw_dock(getattr(self, "_hover_key", ""))
 
     # ============================================================ 关于页
     def _build_about_page(self, parent) -> None:
-        # 关于页：一个大玻璃卡片，底部「快捷键速查」作内部分区
         about_card = ui.RoundCard(parent, pad=16)
         about_card.pack(fill="both", expand=True)
         self._about_card = about_card
@@ -1417,8 +969,6 @@ class App:
             except Exception:
                 pass
 
-        # add=True：保留 RoundCard 的 _sync_height 与 GradientPane 的 _paint，
-        # 不能替换，否则卡片高度无法跟随内容、末尾分区会被裁切。
         b.bind("<Configure>", _fit_note, add=True)
 
         # 分区：快捷键速查（同一大卡片内）
@@ -1438,26 +988,9 @@ class App:
             tk.Label(row, text=v, bg=ui.CARD, fg=ui.TEXT3,
                      font=(ui.FONT, ui.FS_SMALL), anchor="w").pack(side="left")
 
-        # 分区：外观 / 更新线路
-        # 低配机上毛玻璃很吃 CPU（每块面板要裁剪背景 + 模糊 + 超采样），
-        # 这里给个一键降档；线路决定「检查更新」看哪一串 release
-        b4 = self._section(about_card.body, "外观与更新")
-        look_row = tk.Frame(b4, bg=ui.CARD)
-        look_row.pack(fill="x", pady=(2, 4))
-        tk.Label(look_row, text="界面外观", bg=ui.CARD, fg=ui.TEXT2,
-                 font=(ui.FONT, ui.FS_SMALL), width=8,
-                 anchor="w").pack(side="left")
-        self.cb_render = ui.RoundCombo(
-            look_row, ["毛玻璃（好看）", "简约（省资源）"],
-            width=150, height=28)
-        self.cb_render.pack(side="left", padx=(0, 8))
-        self.cb_render.set(
-            "简约（省资源）" if ui.is_lite() else "毛玻璃（好看）")
-        self.cb_render.bind_select(self._on_render_mode_change)
-        self._render_hint = tk.Label(
-            look_row, text="", bg=ui.CARD, fg=ui.TEXT3,
-            font=(ui.FONT, 8), anchor="w")
-        self._render_hint.pack(side="left")
+        b4 = self._section(about_card.body, "界面与更新")
+        tk.Label(b4, text="浅色界面 · 纯色背景，无毛玻璃和背景图片", bg=ui.CARD,
+                 fg=ui.TEXT2, font=(ui.FONT, ui.FS_SMALL), anchor="w").pack(fill="x", pady=(2, 8))
 
         ch_row = tk.Frame(b4, bg=ui.CARD)
         ch_row.pack(fill="x", pady=(0, 4))
@@ -1515,63 +1048,6 @@ class App:
                  fg=ui.TEXT3, font=(ui.FONT, 8), anchor="w").pack(fill="x")
 
     # ============================================================ 外观 / 线路
-    def _on_render_mode_change(self) -> None:
-        """切换界面外观。立即重画，不用重启。"""
-        want_lite = "简约" in self.cb_render.get()
-        mode = "lite" if want_lite else "glass"
-        self._set("ui.render_mode", mode)
-        try:
-            ui.set_mode(mode)
-            self._repaint_all()
-            self.log(f"[界面] 已切到{'简约' if want_lite else '毛玻璃'}外观")
-        except Exception as e:
-            self.log(f"[界面] 切换外观失败：{e}")
-        try:
-            if self._gamma_hint_alive():
-                self._render_hint.configure(
-                    text="已立即生效" if want_lite else "")
-        except Exception:
-            pass
-
-    def _gamma_hint_alive(self) -> bool:
-        try:
-            return bool(self._render_hint.winfo_exists())
-        except Exception:
-            return False
-
-    def _repaint_all(self) -> None:
-        """按当前档位把整棵界面重画一遍（切档位后调）。"""
-        def walk(w):
-            if isinstance(w, ui.GradientPane):
-                try:
-                    w._paint()
-                except Exception:
-                    pass
-            if isinstance(w, ui.RoundCard):
-                try:
-                    w._redraw()
-                    w.tint()
-                except Exception:
-                    pass
-            try:
-                if isinstance(w, ui.RoundButton):
-                    # RoundButton._draw 必须带颜色（normal / hover 两态）
-                    w._draw(w._fill)
-                elif isinstance(w, (ui.RoundCombo, ui.RoundEntry, ui.ToggleRow,
-                                    ui.WinButton)):
-                    w._draw()
-            except Exception:
-                pass
-            for c in w.winfo_children():
-                walk(c)
-
-        try:
-            walk(self.root)
-            # 窗口底色也按档位重来
-            self._bg_photo = None
-            self.root.event_generate("<Configure>")
-        except Exception:
-            pass
 
     def _on_channel_change(self) -> None:
         """切换更新线路：只影响「检查更新」看哪一串 release。"""
@@ -2166,19 +1642,11 @@ class App:
 
         self.prof_hint.configure(
             text=f"共 {len(items)} 条。删除正在用的那条会自动改指第一条。")
-        # 列表行是新加的，要按位置重新着色，否则卡片内部那一段还是死色
-        self.root.after_idle(self._tint_all_cards)
 
     def _section(self, parent, title: str, first: bool = False):
-        """在大玻璃卡片 body 里开一个功能分区。
-
-        非首区先插一条固定分隔线（_keep_bg 让 tint 不改它的颜色），再放
-        分区小标题，返回装内容的普通 Frame。于是一页里所有功能共用一个
-        圆角玻璃框，只在内部用分隔线分区，不再是多个独立小卡片。
-        """
+        """在内容区添加标题和分隔线，返回该分区的容器。"""
         if not first:
             sep = tk.Frame(parent, bg=ui.CARD3, height=1)
-            sep._keep_bg = True
             sep.pack(fill="x", pady=(12, 10))
         tk.Label(parent, text=title, bg=ui.CARD, fg=ui.TEXT2,
                  font=(ui.FONT, 9, "bold"), anchor="w").pack(
@@ -2186,21 +1654,6 @@ class App:
         box = tk.Frame(parent, bg=ui.CARD)
         box.pack(fill="x")
         return box
-
-    def _tint_all_cards(self) -> None:
-        """把所有玻璃卡片里的子控件按位置重着色（内部渐变）。"""
-        def walk(w):
-            for c in w.winfo_children():
-                if isinstance(c, ui.RoundCard):
-                    try:
-                        c.tint()
-                    except Exception:
-                        pass
-                walk(c)
-        try:
-            walk(self.root)
-        except Exception:
-            pass
 
     def _add_profile(self) -> None:
         name = self.e_prof_name.get().strip()

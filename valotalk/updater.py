@@ -68,8 +68,7 @@ UPDATE_FILES = [
     "valotalk/winapi.py",
     "valotalk/updater.py",
     "valotalk/update_ui.py",
-    # 资源：背景图是界面必需（缺了 GradientPane 直接白屏），
-    # 赞助码缺了只是关于页少一块，不致命但一起更新
+    # 附带图片资源；主面板不再使用背景图。
     "valotalk/assets/bg.png",
     "valotalk/assets/sponsor.png",
     "run.bat",
