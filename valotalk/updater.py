@@ -56,6 +56,7 @@ UPDATE_FILES = [
     "valotalk/asr_cloud.py",
     "valotalk/audio_filter.py",
     "valotalk/callouts.py",
+    "valotalk/team_filter.py",
     "valotalk/capture.py",
     "valotalk/config.py",
     "valotalk/envcheck.py",

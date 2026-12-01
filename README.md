@@ -1112,7 +1112,7 @@ valotalk/
 
 ## 12. 本地定制分支维护
 
-本地运行分支为 `codex/local-custom`，合入上游正式版 v3.3.5，同时保留纯色界面、Windows 原生标题栏与缩放，以及切页时的控件和滚动状态。
+本地运行分支为 `codex/local-custom`，已合入上游 v3.3.6-beta（测试版，基于正式版 v3.3.5），同时保留纯色界面、Windows 原生标题栏与缩放，以及切页时的控件和滚动状态。
 版本号仍与上游一致，窗口额外标明“定制”；上游更新器只检查和下载源码，不能直接应用覆盖。
 
 开始采集默认不隐藏主窗口。需要迷你控制条时，在配置页启用“开始采集后收起主窗口”；控制条也使用系统标题栏。
@@ -1121,7 +1121,7 @@ valotalk/
 
 ### 后续升级
 
-先提交本地代码改动，保持工作区干净；配置、密钥、模型及缓存保持本地、不入库。将下面 `vX.Y.Z` 替换为已经核对的正式版 tag：
+先提交本地代码改动，保持工作区干净；配置、密钥、模型及缓存保持本地、不入库。将下面 `vX.Y.Z` 替换为已经核对的目标 tag（测试版需确认发布标记和行为变化）：
 
 ```powershell
 git fetch origin tag vX.Y.Z
@@ -1135,7 +1135,7 @@ git -C cache/integration-vX.Y.Z merge --no-commit --no-ff vX.Y.Z
 .venv\Scripts\python.exe cache/integration-vX.Y.Z/tools/custom_merge_test.py
 .venv\Scripts\python.exe cache/integration-vX.Y.Z/tools/test_custom_updater.py
 .venv\Scripts\python.exe cache/integration-vX.Y.Z/tools/callout_test.py
-.venv\Scripts\python.exe cache/integration-vX.Y.Z/tools/agent_voice_test.py
+.venv\Scripts\python.exe cache/integration-vX.Y.Z/tools/team_filter_test.py
 .venv\Scripts\python.exe cache/integration-vX.Y.Z/tools/ui_response_test.py
 ```
 
@@ -1146,7 +1146,16 @@ git -C cache/integration-vX.Y.Z merge --no-commit --no-ff vX.Y.Z
 关闭 ValoTalk，确认没有尚未保存的代码改动后，在主目录执行：
 
 ```powershell
-git switch codex/pre-v3.3.5
+git switch codex/pre-v3.3.6-beta
 ```
 
-再运行 `run.bat` 即回到升级前的定制代码（提交 `d03b740`）。配置文件不会随 Git 切换。升级前文件 SHA256、合并差异与验证日志保存在本地 `cache/merge_review_v335/`。
+再运行 `run.bat` 即回到升级前的 v3.3.5 定制代码（提交 `3e1d55b`）。配置文件不会随 Git 切换。升级前文件 SHA256、合并差异与验证日志保存在本地 `cache/merge_review_v336_beta/`。
+
+
+### v3.3.6-beta 的过滤行为
+
+当前发布标记为测试版。队友语音先经 `team_filter.is_teammate_voice` 判断，再调用翻译器：命中特工台词或没有队友特征的内容会被跳过；未知内容默认不翻译。这个规则不识别真实说话者身份，部分英语求助语句以及日语等非中英语句可能漏掉。此处沿用上游策略，没有自行扩大词表。
+
+`tools/team_filter_test.py` 验证新过滤器和实际分发调用顺序。上游原有 `tools/agent_voice_test.py` 仍针对旧 `is_agent_voice`；该函数已不在主程序过滤链路内，旧测试不能当作新版准确率证明。发布说明的 41/41 等数字也不是本机真实语音测试结果。
+
+若要回到最早的 v3.1.0 界面定制基线，原 `codex/pre-v3.3.5` 分支仍保留；本次只回退 beta 时使用 `codex/pre-v3.3.6-beta`。

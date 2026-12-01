@@ -38,6 +38,7 @@ class CustomMergeTest(unittest.TestCase):
              cls.config_ns)
         cls.callouts = load_source("callouts")
         cls.audio_filter = load_source("audio_filter")
+        cls.team_filter = load_source("team_filter")
         app_path = ROOT / "valotalk" / "app.py"
         tree = ast.parse(app_path.read_text(encoding="utf-8"))
         nodes = [node for node in tree.body
@@ -111,13 +112,13 @@ class CustomMergeTest(unittest.TestCase):
         for text in ("", "B大两个\n转A", "这是一个比较长的正常句子，不应该把它切成多个字幕段落。", "一，二，三，四"):
             self.assertEqual(split(text), text)
 
-    def test_agent_voice_and_unavailable_process_filter(self):
-        agent = self.audio_filter.is_agent_voice
-        self.assertTrue(agent("Spike planted"))
-        self.assertTrue(agent("Watch this!"))
-        self.assertFalse(agent("Two B main"))
-        self.assertFalse(agent("Watch flank"))
-        self.assertFalse(agent("Spike down"))
+    def test_team_voice_and_unavailable_process_filter(self):
+        teammate = self.team_filter.is_teammate_voice
+        self.assertFalse(teammate("Spike planted"))
+        self.assertFalse(teammate("Watch this!"))
+        self.assertTrue(teammate("Two B main"))
+        self.assertTrue(teammate("Watch flank"))
+        self.assertTrue(teammate("Spike down"))
         # 未配置进程名时必须保留队友语音，不接触 COM 音频会话。
         gate = self.audio_filter.ProcessAudioFilter(lambda key, default=None: default)
         self.assertTrue(gate.is_game_active())

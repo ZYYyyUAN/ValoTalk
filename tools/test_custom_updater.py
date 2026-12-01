@@ -43,7 +43,7 @@ class CustomUpdaterTests(unittest.TestCase):
                 self.assertEqual((result / "upstream.txt").read_text(encoding="utf-8"), "SOURCE")
 
     def test_manifest_includes_new_modules_and_resources(self):
-        for path in ("valotalk/audio_filter.py", "valotalk/callouts.py",
+        for path in ("valotalk/audio_filter.py", "valotalk/callouts.py", "valotalk/team_filter.py",
                      "valotalk/assets/thanks.csv", "valotalk/assets/thanks.json"):
             self.assertIn(path, updater.UPDATE_FILES)
 
